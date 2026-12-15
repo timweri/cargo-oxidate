@@ -8,11 +8,13 @@ pub use json::render_json;
 
 /// A package's publish date and its resulting age, shared by both
 /// age-threshold violation kinds.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Aged {
     pub published: DateTime<Utc>,
     pub age_days: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum ViolationKind {
     TooNew(Aged),
     TooOld(Aged),

@@ -10,10 +10,15 @@ fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
 }
 
-const MIN_AGE_30: AgeBounds = AgeBounds {
-    min_days: 30,
-    max_days: None,
-};
+fn age_policy(max_days: Option<u64>) -> FreshnessPolicy {
+    FreshnessPolicy::new(&crate::report::Policy::new(
+        Some(30),
+        max_days,
+        false,
+        vec![],
+    ))
+    .unwrap()
+}
 
 trait FakeTransportExt {
     /// Scripts a crate's version list: `(num, days_ago)`, none yanked.
@@ -88,7 +93,7 @@ fn suggestions(
         packages,
         direct_requirements,
         working_dir,
-        MIN_AGE_30,
+        &age_policy(None),
         false,
         now(),
         &mut no_progress,

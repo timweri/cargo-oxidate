@@ -4,13 +4,19 @@ use super::*;
 fn kept(
     versions: &[CrateVersionInfo],
     locked: &str,
-    bounds: AgeBounds,
+    max_days: Option<u64>,
     allow_prerelease: bool,
 ) -> Vec<String> {
-    filter_candidates(versions, &v(locked), bounds, now(), allow_prerelease)
-        .into_iter()
-        .map(|(version, _)| version.to_string())
-        .collect()
+    filter_candidates(
+        versions,
+        &v(locked),
+        &age_policy(max_days),
+        now(),
+        allow_prerelease,
+    )
+    .into_iter()
+    .map(|(version, _)| version.to_string())
+    .collect()
 }
 
 /// Versions published `days_ago` days before `now()`, none yanked.
@@ -31,10 +37,7 @@ fn excludes_too_new_yanked_and_out_of_range() {
         make_version("1.3.0", 5, false),   // too new (min age 30)
     ];
 
-    assert_eq!(
-        kept(&versions, "1.5.0", MIN_AGE_30, false),
-        ["1.2.0", "1.0.0"]
-    );
+    assert_eq!(kept(&versions, "1.5.0", None, false), ["1.2.0", "1.0.0"]);
 }
 
 #[test]
@@ -44,7 +47,7 @@ fn higher_semver_precedence_wins_over_more_recent_publish_date() {
     let versions = published(&[("1.2.0", 200), ("1.4.0", 100), ("1.3.9", 40)]);
 
     assert_eq!(
-        kept(&versions, "1.5.0", MIN_AGE_30, false),
+        kept(&versions, "1.5.0", None, false),
         ["1.4.0", "1.3.9", "1.2.0"]
     );
 }
@@ -56,7 +59,7 @@ fn publish_date_breaks_ties_in_equal_semver_precedence() {
     let versions = published(&[("1.3.0+build.1", 100), ("1.3.0+build.2", 50)]);
 
     assert_eq!(
-        kept(&versions, "1.5.0", MIN_AGE_30, false),
+        kept(&versions, "1.5.0", None, false),
         ["1.3.0+build.2", "1.3.0+build.1"]
     );
 }
@@ -77,7 +80,7 @@ fn excludes_versions_that_do_not_precede_locked() {
     for (candidates, locked) in cases {
         let versions = published(candidates);
         assert_eq!(
-            kept(&versions, locked, MIN_AGE_30, false),
+            kept(&versions, locked, None, false),
             Vec::<String>::new(),
             "locked {locked}"
         );
@@ -94,7 +97,7 @@ fn prereleases_are_kept_only_when_allowed_or_locked_is_a_prerelease() {
     ];
     for (locked, allow_prerelease, expected) in cases {
         let versions = published(&[("1.0.0-beta.1", 100)]);
-        let candidates = kept(&versions, locked, MIN_AGE_30, allow_prerelease);
+        let candidates = kept(&versions, locked, None, allow_prerelease);
         assert_eq!(
             !candidates.is_empty(),
             expected,
@@ -106,12 +109,7 @@ fn prereleases_are_kept_only_when_allowed_or_locked_is_a_prerelease() {
 #[test]
 fn max_age_is_inclusive() {
     let versions = published(&[("1.0.0", 365), ("1.1.0", 366), ("1.2.0", 1100)]);
-    let bounds = AgeBounds {
-        min_days: 30,
-        max_days: Some(365),
-    };
-
-    assert_eq!(kept(&versions, "1.5.0", bounds, false), ["1.0.0"]);
+    assert_eq!(kept(&versions, "1.5.0", Some(365), false), ["1.0.0"]);
 }
 
 #[test]
@@ -132,7 +130,7 @@ fn keeps_only_the_locked_versions_caret_compatible_zone() {
     for (locked, candidates, expected) in cases {
         let versions = published(candidates);
         assert_eq!(
-            kept(&versions, locked, MIN_AGE_30, false),
+            kept(&versions, locked, None, false),
             expected,
             "locked {locked}"
         );

@@ -223,21 +223,18 @@ fn check_packages<T: api::Transport>(
         }
 
         match client.fetch_publish_date(&pkg.name, &pkg.version) {
-            Ok(Some(published)) => {
-                summary.checked_packages += 1;
-                report
-                    .violations
-                    .extend(freshness_policy.evaluate(pkg, Some(published), now));
-            }
-            Ok(None) if freshness_policy.excludes_missing() => {
-                summary.excluded_missing_packages += 1;
-            }
-            Ok(None) => {
-                summary.checked_packages += 1;
-                report
-                    .violations
-                    .extend(freshness_policy.evaluate(pkg, None, now));
-            }
+            Ok(published) => match freshness_policy.evaluate(published, now) {
+                policy::Decision::Compliant { .. } => summary.checked_packages += 1,
+                policy::Decision::ExcludedMissing => summary.excluded_missing_packages += 1,
+                policy::Decision::Violation(kind) => {
+                    summary.checked_packages += 1;
+                    report.violations.push(report::Violation {
+                        package: pkg.name.clone(),
+                        version: pkg.version.clone(),
+                        kind,
+                    });
+                }
+            },
             Err(error) => {
                 eprintln!(
                     "error: Could not check {}@{}: {error}",
@@ -293,15 +290,6 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         Err(error) => {
             return failed_report(supplied_lockfile, report_policy, error.to_string(), started);
         }
-    };
-
-    let suggest_age_bounds = if cli.suggest_fix {
-        cli.min_age_days.map(|min_days| suggest::AgeBounds {
-            min_days,
-            max_days: cli.max_age_days,
-        })
-    } else {
-        None
     };
 
     let working_dir = match std::env::current_dir() {
@@ -363,9 +351,7 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         .violations
         .iter()
         .any(|violation| matches!(violation.kind, report::ViolationKind::TooNew(_)));
-    if let Some(age_bounds) = suggest_age_bounds
-        && has_too_new
-    {
+    if cli.suggest_fix && has_too_new {
         let lockfile_dir = loaded_lockfile.path.parent().unwrap_or(&working_dir);
 
         let (direct_requirements, manifest_warnings) =
@@ -391,7 +377,7 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
             &packages,
             &direct_requirements,
             lockfile_dir,
-            age_bounds,
+            &freshness_policy,
             cli.include_prerelease,
             now,
             &mut print_suggestion_progress,

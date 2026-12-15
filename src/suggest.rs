@@ -1,6 +1,7 @@
 use crate::api::{CrateVersionInfo, CratesIoClient, Transport};
 use crate::lockfile::Package;
 use crate::manifest::{DirectRequirement, RequirementSource};
+use crate::policy::{Decision, FreshnessPolicy};
 use crate::report::{Violation, ViolationKind};
 use chrono::{DateTime, Utc};
 use semver::{Version, VersionReq};
@@ -93,13 +94,6 @@ fn same_compatible_zone(a: &Version, b: &Version) -> bool {
     }
 }
 
-/// Age limits a suggested version must satisfy, mirroring the policy check.
-#[derive(Debug, Clone, Copy)]
-pub struct AgeBounds {
-    pub min_days: u64,
-    pub max_days: Option<u64>,
-}
-
 /// Keeps old-enough, non-yanked compatible versions older than `locked`
 /// and no older than the maximum age, ordered by semver precedence
 /// descending (publish date breaks ties). Excludes prereleases unless
@@ -107,17 +101,19 @@ pub struct AgeBounds {
 fn filter_candidates(
     versions: &[CrateVersionInfo],
     locked: &Version,
-    age_bounds: AgeBounds,
+    policy: &FreshnessPolicy,
     now: DateTime<Utc>,
     allow_prerelease: bool,
 ) -> Vec<(Version, i64)> {
-    let min_age_threshold = now - chrono::Duration::days(age_bounds.min_days as i64);
     let allow_pre = allow_prerelease || !locked.pre.is_empty();
 
     let mut candidates: Vec<(Version, DateTime<Utc>, i64)> = versions
         .iter()
-        .filter(|v| !v.yanked && v.created_at <= min_age_threshold)
+        .filter(|v| !v.yanked)
         .filter_map(|v| {
+            let Decision::Compliant { age_days } = policy.evaluate(Some(v.created_at), now) else {
+                return None;
+            };
             let parsed = Version::parse(&v.num).ok()?;
             if !allow_pre && !parsed.pre.is_empty() {
                 return None;
@@ -132,10 +128,6 @@ fn filter_candidates(
             // the semver spec instead: it ignores build metadata, and
             // orders prereleases below the release they precede.
             if parsed.cmp_precedence(locked) != std::cmp::Ordering::Less {
-                return None;
-            }
-            let age_days = (now - v.created_at).num_days();
-            if age_bounds.max_days.is_some_and(|max| age_days > max as i64) {
                 return None;
             }
             Some((parsed, v.created_at, age_days))
@@ -500,7 +492,7 @@ pub fn generate_suggestions<T: Transport>(
     all_packages: &[Package],
     direct_requirements: &[DirectRequirement],
     working_dir: &Path,
-    age_bounds: AgeBounds,
+    policy: &FreshnessPolicy,
     allow_prerelease: bool,
     now: DateTime<Utc>,
     on_progress: &mut dyn FnMut(SuggestionProgress),
@@ -571,7 +563,7 @@ pub fn generate_suggestions<T: Transport>(
             &violation.version,
             target_source,
         );
-        let candidates = filter_candidates(&versions, &locked, age_bounds, now, allow_prerelease);
+        let candidates = filter_candidates(&versions, &locked, policy, now, allow_prerelease);
 
         let outcome = match walk(candidates, gathered.constraints) {
             WalkResult::Suggest(version, age_days) => Outcome::Suggest {

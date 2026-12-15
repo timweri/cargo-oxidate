@@ -108,7 +108,7 @@ fn ignores_violations_that_are_not_too_new() {
         &[],
         &[],
         Path::new("/work"),
-        MIN_AGE_30,
+        &age_policy(None),
         false,
         now(),
         &mut no_progress,
@@ -148,7 +148,7 @@ fn a_bad_violation_does_not_abort_the_others() {
         &packages,
         &[],
         Path::new("/work"),
-        MIN_AGE_30,
+        &age_policy(None),
         false,
         now(),
         &mut |p: SuggestionProgress| {
