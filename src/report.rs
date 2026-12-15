@@ -106,8 +106,8 @@ pub struct RunReport {
     /// None when suggestions were not requested. Otherwise, this contains
     /// every investigation outcome and may be empty.
     pub suggestions: Option<Vec<Outcome>>,
-    /// Explicit manifest for updates outside the current project.
-    pub update_manifest: Option<PathBuf>,
+    /// Manifest argument for nested projects and standalone lockfiles.
+    pub update_manifest: Option<String>,
     pub duration: Duration,
 }
 
@@ -257,7 +257,7 @@ pub fn print_report(report: &RunReport) {
     }
 }
 
-fn print_suggestions(outcomes: &[Outcome], manifest: Option<&Path>) {
+fn print_suggestions(outcomes: &[Outcome], manifest: Option<&str>) {
     let suggested: Vec<String> = outcomes
         .iter()
         .filter_map(|o| suggestion_line(o, manifest))
@@ -287,7 +287,7 @@ fn print_suggestions(outcomes: &[Outcome], manifest: Option<&Path>) {
     }
 }
 
-fn suggestion_line(outcome: &Outcome, manifest: Option<&Path>) -> Option<String> {
+fn suggestion_line(outcome: &Outcome, manifest: Option<&str>) -> Option<String> {
     let OutcomeKind::Suggested {
         suggested_version,
         suggested_age_days,
@@ -312,7 +312,7 @@ fn suggestion_line(outcome: &Outcome, manifest: Option<&Path>) -> Option<String>
 }
 
 /// The `cargo update` command that applies a suggested downgrade.
-fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&Path>) -> String {
+fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&str>) -> String {
     let Outcome {
         package_spec,
         locked_version,
@@ -321,7 +321,6 @@ fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&
     let mut command =
         format!("cargo update -p {package_spec}@{locked_version} --precise {suggested_version}");
     if let Some(path) = manifest {
-        let path = path.to_string_lossy();
         command.push_str(" --manifest-path ");
         if path.starts_with('-') {
             command.push_str("./");
@@ -330,7 +329,7 @@ fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
         {
-            command.push_str(&path);
+            command.push_str(path);
         } else {
             // A single quote ends a POSIX shell literal. Escape it outside
             // the literal, then reopen it for the rest of the path.

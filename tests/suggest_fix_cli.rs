@@ -378,6 +378,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     assert!(stderr.contains("matching Cargo.toml"), "{stderr}");
 }
 
+fn assert_updates_unavailable(report: &Value, reason: &str) {
+    let outcomes = report["suggestions"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 4);
+    for outcome in outcomes {
+        assert_eq!(outcome["kind"], "unavailable", "{outcome}");
+        assert!(
+            outcome["reason"].as_str().unwrap().contains(reason),
+            "{outcome}"
+        );
+        assert!(outcome.get("command").is_none());
+    }
+}
+
 #[test]
 fn a_snapshot_cannot_suggest_an_update_to_the_active_lockfile() {
     let project = copied_fixture();
@@ -388,15 +401,49 @@ fn a_snapshot_cannot_suggest_an_update_to_the_active_lockfile() {
     )
     .unwrap();
     let json = suggestions_json(project.path(), &cache, "snapshot.lock");
-    let suggestion = &json["suggestions"][0];
-    assert_eq!(suggestion["kind"], "unavailable");
-    assert!(
-        suggestion["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Cargo.lock")
+    assert_updates_unavailable(&json, "Cargo.lock");
+}
+
+#[test]
+fn updates_require_the_workspace_lockfile_unless_the_package_is_excluded() {
+    let project = copied_fixture();
+    let root = project.path();
+    let member = root.join("app");
+    let cache = mixed_cache(root, "^1.5");
+    fs::copy(root.join("Cargo.lock"), member.join("Cargo.lock")).unwrap();
+
+    for (cwd, lockfile) in [(root, "app/Cargo.lock"), (member.as_path(), "Cargo.lock")] {
+        let json = suggestions_json(cwd, &cache, lockfile);
+        assert_updates_unavailable(&json, "workspace");
+    }
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nexclude = [\"app\"]\n",
+    )
+    .unwrap();
+    let json = suggestions_json(root, &cache, "app/Cargo.lock");
+    assert_eq!(
+        json["suggestions"][0]["command"],
+        "cargo update -p alpha@1.5.0 --precise 1.4.0 --manifest-path app/Cargo.toml"
     );
-    assert!(suggestion.get("command").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_path_printed_in_the_update_command_has_to_be_printable() {
+    let project = tempdir().unwrap();
+    let dir = project.path().join("two\nlines");
+    copy_fixture(&dir);
+    let cache = mixed_cache(project.path(), "^1.5");
+
+    let nested = suggestions_json(project.path(), &cache, "two\nlines/Cargo.lock");
+    assert_updates_unavailable(&nested, "path");
+    let local = suggestions_json(&dir, &cache, "Cargo.lock");
+    assert_eq!(
+        local["suggestions"][0]["command"],
+        "cargo update -p alpha@1.5.0 --precise 1.4.0"
+    );
 }
 
 #[test]

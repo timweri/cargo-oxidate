@@ -345,21 +345,9 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         .iter()
         .any(|violation| matches!(violation.kind, report::ViolationKind::TooNew(_)));
     if cli.suggest_fix && has_too_new {
-        let lockfile_dir = loaded_lockfile.path.parent().unwrap_or(&working_dir);
-        let manifest = lockfile_dir.join("Cargo.toml");
-        // An explicit path also stops Cargo walking up to an unrelated parent
-        // workspace when the checked lockfile has no adjacent manifest.
-        if lockfile_dir != working_dir || !manifest.is_file() {
-            report.update_manifest = Some(
-                manifest
-                    .strip_prefix(&working_dir)
-                    .unwrap_or(&manifest)
-                    .to_owned(),
-            );
-        }
-
-        let (direct_requirements, manifest_warnings) =
-            manifest::load_direct_requirements(lockfile_dir);
+        let mut manifest_warnings = Vec::new();
+        let project =
+            manifest::load_project(&loaded_lockfile.path, &working_dir, &mut manifest_warnings);
         for warning in manifest_warnings {
             eprintln!("warning: {warning}");
             report
@@ -379,17 +367,19 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
             &mut client,
             &report.violations,
             &packages,
-            &direct_requirements,
-            &loaded_lockfile.path,
-            &freshness_policy,
-            cli.include_prerelease,
-            now,
+            project.as_ref().map_err(String::as_str),
+            suggest::SuggestionOptions {
+                policy: &freshness_policy,
+                allow_prerelease: cli.include_prerelease,
+                now,
+            },
             &mut print_suggestion_progress,
         );
         for warning in outcomes.iter().filter_map(unavailable_warning) {
             eprintln!("warning: {}", warning.message);
             report.warnings.push(warning);
         }
+        report.update_manifest = project.ok().and_then(|p| p.update_manifest);
         report.suggestions = Some(outcomes);
     }
 

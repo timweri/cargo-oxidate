@@ -1,6 +1,6 @@
 use crate::api::{CrateVersionInfo, CratesIoClient, Transport};
 use crate::lockfile::Package;
-use crate::manifest::{DirectRequirement, RequirementSource};
+use crate::manifest::{DirectRequirement, Project, RequirementSource};
 use crate::policy::{Decision, FreshnessPolicy};
 use crate::report::{Violation, ViolationKind};
 use chrono::{DateTime, Utc};
@@ -27,9 +27,9 @@ pub enum BlockerKind {
 
 /// A requirement placed by a lockfile dependent or the user's manifest.
 struct Constraint {
-    pub blocker_name: String,
-    pub blocker_kind: BlockerKind,
-    pub req: VersionReq,
+    blocker_name: String,
+    blocker_kind: BlockerKind,
+    req: VersionReq,
 }
 
 /// The package or manifest and requirement blocking a downgrade.
@@ -191,9 +191,9 @@ struct GatheredConstraints {
     unverified_dependents: Vec<String>,
 }
 
-/// Dependents keyed by full package identity, including source, so equal name
-/// and version from different origins never share constraints.
-type DependentsIndex<'a> = HashMap<(&'a str, &'a str, Option<&'a str>), Vec<&'a Package>>;
+/// Name, locked version and source. Different origins never share constraints.
+type PackageKey<'a> = (&'a str, &'a str, Option<&'a str>);
+type DependentsIndex<'a> = HashMap<PackageKey<'a>, Vec<&'a Package>>;
 
 /// Packages keyed by name and version for source lookup and pkgid ambiguity.
 type NameVersionIndex<'a> = HashMap<(&'a str, &'a str), Vec<&'a Package>>;
@@ -305,26 +305,20 @@ fn attribute_requirements(
 }
 
 /// Gathers requirements from registry dependents and local manifests.
-#[allow(clippy::too_many_arguments)]
 fn gather_constraints<T: Transport>(
     client: &mut CratesIoClient<T>,
     dependents_index: &DependentsIndex,
     name_version_index: &NameVersionIndex,
     direct_requirements: &[DirectRequirement],
     working_dir: &Path,
-    name: &str,
-    locked_version: &str,
-    source: Option<&str>,
+    target: PackageKey,
+    locked: &Version,
 ) -> GatheredConstraints {
+    let (name, _, source) = target;
     let mut constraints = Vec::new();
     let mut unverified_dependents = Vec::new();
-    let locked = Version::parse(locked_version).ok();
 
-    let dependents = dependents_index
-        .get(&(name, locked_version, source))
-        .into_iter()
-        .flatten()
-        .copied();
+    let dependents = dependents_index.get(&target).into_iter().flatten().copied();
 
     for dependent in dependents {
         let unverified = if dependent.is_registry {
@@ -333,7 +327,7 @@ fn gather_constraints<T: Transport>(
                 name_version_index,
                 dependent,
                 name,
-                locked.as_ref(),
+                locked,
                 source,
             );
             let unverified = result.unverified;
@@ -349,7 +343,7 @@ fn gather_constraints<T: Transport>(
                 .filter(|r| r.crate_name == name && r.declaring_package == dependent.name)
                 .filter(|r| r.declaring_version.as_deref() == Some(dependent.version.as_str()))
                 .filter(|r| r.source == RequirementSource::CratesIo)
-                .filter(|r| locked.as_ref().is_some_and(|v| r.req.matches(v)))
+                .filter(|r| r.req.matches(locked))
                 .collect();
 
             let declarations: Vec<NormalizedDeclaration> = matching
@@ -407,7 +401,7 @@ fn registry_dependent_constraints<T: Transport>(
     name_version_index: &NameVersionIndex,
     dependent: &Package,
     name: &str,
-    locked: Option<&Version>,
+    locked: &Version,
     source: Option<&str>,
 ) -> RegistryConstraints {
     // Without a readable index record for the dependent, nothing can be enforced.
@@ -426,7 +420,7 @@ fn registry_dependent_constraints<T: Transport>(
             continue;
         }
         match VersionReq::parse(&dep.req) {
-            Ok(req) if locked.is_some_and(|v| req.matches(v)) => {
+            Ok(req) if req.matches(locked) => {
                 let mandatory = dep.optional != Some(true);
                 declarations.push(NormalizedDeclaration { req, mandatory });
             }
@@ -486,48 +480,51 @@ fn package_spec_of(package: &Package, index: &NameVersionIndex) -> String {
     build_package_spec(&package.name, package.source.as_deref(), is_ambiguous)
 }
 
-fn find_candidates<T: Transport>(
+pub struct SuggestionOptions<'a> {
+    pub policy: &'a FreshnessPolicy,
+    pub allow_prerelease: bool,
+    pub now: DateTime<Utc>,
+}
+
+fn suggest_one<T: Transport>(
     client: &mut CratesIoClient<T>,
-    violation: &Violation,
-    lockfile: &Path,
-    policy: &FreshnessPolicy,
-    now: DateTime<Utc>,
-    allow_prerelease: bool,
-) -> Result<Vec<(Version, i64)>, String> {
-    if !lockfile.ends_with("Cargo.lock") {
-        return Err("Cargo updates Cargo.lock. Check the project's active Cargo.lock to get an update command.".into());
-    }
-    if lockfile
-        .to_str()
-        .is_none_or(|path| path.chars().any(char::is_control))
-    {
-        return Err("The project path cannot be represented safely in an update command.".into());
-    }
-    let locked =
-        Version::parse(&violation.version).map_err(|_| "Locked version is not valid SemVer")?;
-    let versions = client
-        .fetch_all_versions(&violation.package)
-        .map_err(|e| e.to_string())?;
-    Ok(filter_candidates(
+    target: PackageKey,
+    project: Result<&Project, &str>,
+    dependents: &DependentsIndex,
+    names: &NameVersionIndex,
+    options: &SuggestionOptions,
+) -> Result<OutcomeKind, String> {
+    let project = project?;
+    let (name, version, _) = target;
+    let locked = Version::parse(version).map_err(|_| "Locked version is not valid SemVer")?;
+    let versions = client.fetch_all_versions(name).map_err(|e| e.to_string())?;
+    let candidates = filter_candidates(
         &versions,
         &locked,
-        policy,
-        now,
-        allow_prerelease,
-    ))
+        options.policy,
+        options.now,
+        options.allow_prerelease,
+    );
+    Ok(walk(&candidates, || {
+        gather_constraints(
+            client,
+            dependents,
+            names,
+            &project.requirements,
+            project.dir,
+            target,
+            &locked,
+        )
+    }))
 }
 
 /// Generates outcomes for "too new" violations; empty when there are none.
-#[allow(clippy::too_many_arguments)]
 pub fn generate_suggestions<T: Transport>(
     client: &mut CratesIoClient<T>,
     violations: &[Violation],
     all_packages: &[Package],
-    direct_requirements: &[DirectRequirement],
-    lockfile: &Path,
-    policy: &FreshnessPolicy,
-    allow_prerelease: bool,
-    now: DateTime<Utc>,
+    project: Result<&Project, &str>,
+    options: SuggestionOptions,
     on_progress: &mut dyn FnMut(SuggestionProgress),
 ) -> Vec<Outcome> {
     let too_new: Vec<&Violation> = violations
@@ -535,7 +532,6 @@ pub fn generate_suggestions<T: Transport>(
         .filter(|v| matches!(v.kind, ViolationKind::TooNew(_)))
         .collect();
 
-    let working_dir = lockfile.parent().unwrap_or(Path::new("."));
     let (dependents_index, name_version_index) = build_indexes(all_packages);
 
     let mut outcomes = Vec::with_capacity(too_new.len());
@@ -547,8 +543,10 @@ pub fn generate_suggestions<T: Transport>(
             package: violation.package.clone(),
         });
 
+        let name = violation.package.as_str();
+        let version = violation.version.as_str();
         let same_name_version = name_version_index
-            .get(&(violation.package.as_str(), violation.version.as_str()))
+            .get(&(name, version))
             .map(Vec::as_slice)
             .unwrap_or_default();
 
@@ -559,30 +557,19 @@ pub fn generate_suggestions<T: Transport>(
             .find(|p| p.is_registry)
             .and_then(|p| p.source.as_deref());
 
-        let package_spec = build_package_spec(
-            &violation.package,
-            target_source,
-            same_name_version.len() > 1,
-        );
+        let package_spec = build_package_spec(name, target_source, same_name_version.len() > 1);
 
-        let kind = match find_candidates(client, violation, lockfile, policy, now, allow_prerelease)
-        {
-            Err(reason) => OutcomeKind::Unavailable { reason },
-            Ok(candidates) => walk(&candidates, || {
-                gather_constraints(
-                    client,
-                    &dependents_index,
-                    &name_version_index,
-                    direct_requirements,
-                    working_dir,
-                    &violation.package,
-                    &violation.version,
-                    target_source,
-                )
-            }),
-        };
+        let kind = suggest_one(
+            client,
+            (name, version, target_source),
+            project,
+            &dependents_index,
+            &name_version_index,
+            &options,
+        )
+        .unwrap_or_else(|reason| OutcomeKind::Unavailable { reason });
         if matches!(kind, OutcomeKind::Suggested { .. }) {
-            suggested.insert((violation.package.as_str(), violation.version.as_str()));
+            suggested.insert((name, version));
         }
         outcomes.push(Outcome {
             package: violation.package.clone(),

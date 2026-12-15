@@ -76,26 +76,31 @@ fn too_new(package: &str, locked_version: &str) -> Violation {
     }
 }
 
-/// Calls production `generate_suggestions` with the fixed 30-day
-/// minimum age, no prerelease admission, and `now()` that almost every
-/// call site in this module shares.
+fn project(requirements: Vec<DirectRequirement>) -> Project<'static> {
+    Project {
+        dir: Path::new("/work"),
+        requirements,
+        update_manifest: None,
+    }
+}
+
 fn suggestions(
     transport: FakeTransport,
     violations: &[Violation],
     packages: &[Package],
-    direct_requirements: &[DirectRequirement],
+    requirements: Vec<DirectRequirement>,
 ) -> Vec<Outcome> {
-    let mut no_progress = |_| {};
     generate_suggestions(
         &mut fast_client(transport, None),
         violations,
         packages,
-        direct_requirements,
-        Path::new("/work/Cargo.lock"),
-        &age_policy(None),
-        false,
-        now(),
-        &mut no_progress,
+        Ok(&project(requirements)),
+        SuggestionOptions {
+            policy: &age_policy(None),
+            allow_prerelease: false,
+            now: now(),
+        },
+        &mut |_| {},
     )
 }
 

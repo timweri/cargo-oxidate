@@ -134,10 +134,7 @@ fn diagnostic_json(diagnostic: &Diagnostic) -> JsonDiagnostic {
     }
 }
 
-fn suggestion_json<'a>(
-    outcome: &'a Outcome,
-    manifest: Option<&std::path::Path>,
-) -> JsonSuggestion<'a> {
+fn suggestion_json<'a>(outcome: &'a Outcome, manifest: Option<&str>) -> JsonSuggestion<'a> {
     let command = match &outcome.kind {
         OutcomeKind::Suggested {
             suggested_version, ..

@@ -77,9 +77,8 @@ fn gather(
         &name_version_index,
         requirements,
         Path::new("/work"),
-        "foo",
-        locked_version,
-        Some(CRATES_IO_SOURCE),
+        ("foo", locked_version, Some(CRATES_IO_SOURCE)),
+        &v(locked_version),
     )
 }
 
@@ -126,17 +125,11 @@ fn ignores_violations_that_are_not_too_new() {
             age_days: 1000,
         }),
     };
-    let mut no_progress = |_| {};
-    let outcomes = generate_suggestions(
-        &mut fast_client(FakeTransport::default(), None),
+    let outcomes = suggestions(
+        FakeTransport::default(),
         std::slice::from_ref(&too_old),
         &[],
-        &[],
-        Path::new("/work/Cargo.lock"),
-        &age_policy(None),
-        false,
-        now(),
-        &mut no_progress,
+        vec![],
     );
     assert!(outcomes.is_empty());
 
@@ -145,7 +138,7 @@ fn ignores_violations_that_are_not_too_new() {
     transport.versions("serde", &[("1.0.0", 50)]);
     let violations = [too_new("serde", "1.0.0"), too_old];
     let packages = [pkg("serde", "1.0.0", &[])];
-    let outcomes = suggestions(transport, &violations, &packages, &[]);
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
     assert_eq!(
         outcomes,
         [outcome("serde", "1.0.0", OutcomeKind::NoEligibleDowngrade)]
@@ -174,11 +167,12 @@ fn a_bad_violation_does_not_abort_the_others() {
         &mut fast_client(transport, None),
         &violations,
         &packages,
-        &[],
-        Path::new("/work/Cargo.lock"),
-        &age_policy(None),
-        false,
-        now(),
+        Ok(&project(vec![])),
+        SuggestionOptions {
+            policy: &age_policy(None),
+            allow_prerelease: false,
+            now: now(),
+        },
         &mut |p: SuggestionProgress| {
             progress.push(format!("{}/{} {}", p.current, p.total, p.package))
         },
@@ -282,7 +276,7 @@ fn registry_dependent_declarations_decide_the_outcome() {
             pkg("app", "1.0.0", &[("serde", "1.5.0")]),
         ];
         let violations = [too_new("serde", "1.5.0")];
-        let outcomes = suggestions(transport, &violations, &packages, &[]);
+        let outcomes = suggestions(transport, &violations, &packages, vec![]);
         assert_eq!(outcomes, [outcome("serde", "1.5.0", expected)], "{case}");
     }
 }
@@ -310,7 +304,7 @@ fn a_same_name_version_package_from_another_source_does_not_leak_dependents() {
         consumer.dependencies[0].source = twin_source.map(str::to_string);
         let packages = [pkg("serde", "1.5.0", &[]), twin, consumer];
         let violations = [too_new("serde", "1.5.0")];
-        let outcomes = suggestions(transport, &violations, &packages, &[]);
+        let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
         assert_eq!(
             outcomes,
@@ -386,7 +380,7 @@ fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_
             app,
         ];
         let violations = [too_new("anyhow", "1.0.102")];
-        let outcomes = suggestions(transport, &violations, &packages, &requirements);
+        let outcomes = suggestions(transport, &violations, &packages, requirements);
         assert_eq!(
             outcomes,
             [Outcome {
@@ -414,7 +408,7 @@ fn a_blocker_duplicated_at_the_same_name_version_is_source_qualified() {
         external_pkg("app", "1.0.0", GIT_SOURCE, &[]),
     ];
     let violations = [too_new("serde", "1.5.0")];
-    let outcomes = suggestions(transport, &violations, &packages, &[]);
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
     assert_eq!(
         outcomes,
@@ -428,7 +422,7 @@ fn a_blocker_duplicated_at_the_same_name_version_is_source_qualified() {
 
 #[test]
 fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
-    let blocked = |transport, packages: &[Package], requirements: &[DirectRequirement]| {
+    let blocked = |transport, packages: &[Package], requirements| {
         let violations = [too_new("serde", "1.5.0")];
         let outcomes = suggestions(transport, &violations, packages, requirements);
         let OutcomeKind::Blocked { blocker, .. } = outcomes.into_iter().next().unwrap().kind else {
@@ -447,7 +441,7 @@ fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
         pkg("serde", "1.5.0", &[]),
         pkg("app", "1.0.0", &[("serde", "1.5.0")]),
     ];
-    let blocker = blocked(transport, &packages, &[]);
+    let blocker = blocked(transport, &packages, vec![]);
     assert_eq!(blocker.name, "app");
     assert!(matches!(
         &blocker.kind,
@@ -460,8 +454,8 @@ fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
         pkg("serde", "1.5.0", &[]),
         non_registry_pkg("app", "0.1.0", &[("serde", "1.5.0")]),
     ];
-    let requirements = [local_requirement("app", "0.1.0", "serde", "^1.5")];
-    let blocker = blocked(transport, &packages, &requirements);
+    let requirements = vec![local_requirement("app", "0.1.0", "serde", "^1.5")];
+    let blocker = blocked(transport, &packages, requirements);
     assert_eq!(blocker.name, "Cargo.toml");
     assert!(matches!(blocker.kind, BlockerKind::Manifest));
 }
@@ -484,7 +478,7 @@ fn also_suggested_stays_keyed_by_name_and_version_when_the_blocker_is_duplicated
         external_pkg("app", "1.1.0", GIT_SOURCE, &[]),
     ];
     let violations = [too_new("serde", "1.5.0"), too_new("app", "1.1.0")];
-    let outcomes = suggestions(transport, &violations, &packages, &[]);
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
     assert_eq!(
         outcomes,
@@ -503,94 +497,40 @@ fn also_suggested_stays_keyed_by_name_and_version_when_the_blocker_is_duplicated
 }
 
 #[test]
-fn unavailable_outcome_for_a_duplicated_package_carries_the_qualified_spec() {
-    // The invalid-SemVer early exit must still report the ambiguous spec.
-    let packages = [
-        pkg("anyhow", "not-semver", &[]),
-        external_pkg("anyhow", "not-semver", ALT_REGISTRY_SOURCE, &[]),
+fn unavailable_outcomes_keep_the_locked_version_and_qualified_spec() {
+    let cases = [
+        ("not-semver", None, "Locked version is not valid SemVer"),
+        (
+            "1.0.102",
+            Some(ScriptedResponse::Error),
+            "Network error fetching versions for anyhow: connection timed out",
+        ),
+        (
+            "1.0.102",
+            Some(ScriptedResponse::Http(404, String::new())),
+            "HTTP 404 fetching versions for anyhow",
+        ),
     ];
-    let violations = [too_new("anyhow", "not-semver")];
-    let outcomes = suggestions(FakeTransport::default(), &violations, &packages, &[]);
-    assert_eq!(
-        outcomes,
-        [Outcome {
-            package: "anyhow".into(),
-            package_spec: format!("{CRATES_IO_SOURCE}#anyhow"),
-            locked_version: "not-semver".into(),
-            kind: OutcomeKind::Unavailable {
-                reason: "Locked version is not valid SemVer".into()
-            },
-        }]
-    );
-}
-
-#[test]
-fn unavailable_outcome_for_a_failed_versions_fetch_carries_the_qualified_spec() {
-    // The fetch-error arm must also report the ambiguous spec.
-    let transport = FakeTransport::default();
-    transport.versions_error("anyhow");
-    let packages = [
-        pkg("anyhow", "1.0.102", &[]),
-        external_pkg("anyhow", "1.0.102", ALT_REGISTRY_SOURCE, &[]),
-    ];
-    let violations = [too_new("anyhow", "1.0.102")];
-    let outcomes = suggestions(transport, &violations, &packages, &[]);
-    assert_eq!(
-        outcomes,
-        [Outcome {
-            package: "anyhow".into(),
-            package_spec: format!("{CRATES_IO_SOURCE}#anyhow"),
-            locked_version: "1.0.102".into(),
-            kind: OutcomeKind::Unavailable {
-                reason: "Network error fetching versions for anyhow: connection timed out".into()
-            },
-        }]
-    );
-}
-
-#[test]
-fn a_missing_versions_listing_makes_the_suggestion_unavailable() {
-    let transport = FakeTransport::default();
-    transport.push(
-        &versions_url("serde"),
-        ScriptedResponse::Http(404, String::new()),
-    );
-    let outcomes = suggestions(
-        transport,
-        &[too_new("serde", "1.5.0")],
-        &[pkg("serde", "1.5.0", &[])],
-        &[],
-    );
-
-    let warning = crate::unavailable_warning(&outcomes[0]).expect("missing versions warning");
-    assert_eq!(warning.package.as_deref(), Some("serde"));
-    assert_eq!(warning.version.as_deref(), Some("1.5.0"));
-    assert!(warning.message.contains("404"));
-}
-
-#[cfg(unix)]
-#[test]
-fn unprintable_paths_do_not_produce_lossy_or_multiline_update_commands() {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    for lockfile in [
-        Path::new(OsStr::from_bytes(b"/work/\xff/Cargo.lock")),
-        Path::new("/work/new\nline/Cargo.lock"),
-    ] {
-        let outcomes = generate_suggestions(
-            &mut fast_client(FakeTransport::default(), None),
-            &[too_new("serde", "1.5.0")],
-            &[pkg("serde", "1.5.0", &[])],
-            &[],
-            lockfile,
-            &age_policy(None),
-            false,
-            now(),
-            &mut |_| {},
-        );
-        assert!(
-            matches!(&outcomes[0].kind, OutcomeKind::Unavailable { reason } if reason.contains("path"))
+    for (version, response, reason) in cases {
+        let transport = FakeTransport::default();
+        if let Some(response) = response {
+            transport.push(&versions_url("anyhow"), response);
+        }
+        let packages = [
+            pkg("anyhow", version, &[]),
+            external_pkg("anyhow", version, ALT_REGISTRY_SOURCE, &[]),
+        ];
+        let violations = [too_new("anyhow", version)];
+        assert_eq!(
+            suggestions(transport, &violations, &packages, vec![]),
+            [Outcome {
+                package: "anyhow".into(),
+                package_spec: format!("{CRATES_IO_SOURCE}#anyhow"),
+                locked_version: version.into(),
+                kind: OutcomeKind::Unavailable {
+                    reason: reason.into()
+                },
+            }]
         );
     }
 }
@@ -604,7 +544,7 @@ fn no_eligible_versions_skips_dependent_lookups() {
         pkg("serde", "1.5.0", &[]),
         pkg("app", "1.0.0", &[("serde", "1.5.0")]),
     ];
-    let outcomes = suggestions(transport, &[too_new("serde", "1.5.0")], &packages, &[]);
+    let outcomes = suggestions(transport, &[too_new("serde", "1.5.0")], &packages, vec![]);
     assert_eq!(
         outcomes,
         [outcome("serde", "1.5.0", OutcomeKind::NoEligibleDowngrade)]
@@ -788,7 +728,7 @@ fn also_suggested_follows_whether_the_blocker_itself_has_a_suggestion() {
             pkg("target", "1.5.0", &[]),
             pkg("y", "1.5.0", &[("target", "1.5.0")]),
         ];
-        let outcomes = suggestions(transport, &violations, &packages, &[]);
+        let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
         assert_eq!(
             outcomes,
@@ -827,7 +767,7 @@ fn also_suggested_is_false_when_only_another_version_of_the_blocker_is_suggested
         pkg("foo", "1.5.0", &[]),
         pkg("foo", "2.5.0", &[("target", "1.5.0")]),
     ];
-    let outcomes = suggestions(transport, &violations, &packages, &[]);
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
     assert_eq!(
         outcomes,
@@ -875,9 +815,8 @@ fn stale_cached_index_records_missing_dependent_version_are_refetched() {
         &name_version_index,
         &[],
         Path::new("/work"),
-        "foo",
-        "1.5.0",
-        Some(CRATES_IO_SOURCE),
+        ("foo", "1.5.0", Some(CRATES_IO_SOURCE)),
+        &v("1.5.0"),
     );
 
     assert!(gathered.unverified_dependents.is_empty());

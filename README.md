@@ -43,11 +43,10 @@ At least one of `--min-age-days` or `--max-age-days` must be specified.
 each package that is too new. It checks dependency requirements it can verify from `Cargo.lock`
 and workspace manifests. Suggested versions also satisfy `--max-age-days` when it is set.
 
-Run the suggested commands from the directory where you ran the check. For a nested project,
-the command includes `--manifest-path` pointing to the manifest beside the resolved lockfile.
-Paths with spaces or shell characters use POSIX shell quoting. If the lockfile is standalone,
-restore its matching `Cargo.toml` beside it before applying suggestions. A differently named
-snapshot can be checked, but only the active `Cargo.lock` gets update commands.
+Check the workspace root's `Cargo.lock` and run suggestions from the directory where you ran
+the check. For nested projects, commands include `--manifest-path` with POSIX shell quoting
+when needed. Snapshots and stale copies in workspace members get age checks only.
+For a standalone lockfile, restore its matching `Cargo.toml` beside it before applying updates.
 
 Registry requirements come from the crates.io index. An optional registry declaration that cannot
 be confirmed active is shown as unverified. Target-specific registry declarations are enforced.
