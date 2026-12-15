@@ -1,5 +1,6 @@
 use chrono::{Duration, Utc};
 use flate2::write::GzEncoder;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,26 +15,37 @@ type CacheEntry<'a> = (&'a str, &'a str, i64, Vec<(&'a str, i64)>);
 fn run_oxidate(cwd: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .args(args)
+        .env_remove("CARGO_OXIDATE_CACHE_PATH")
         .current_dir(cwd)
         .output()
         .expect("cargo-oxidate should run")
 }
 
-fn run_suggest_fix(cwd: &Path, cache: &Path) -> Output {
-    run_oxidate(
-        cwd,
-        &[
-            "--min-age-days",
-            "30",
-            "--suggest-fix",
-            "--cache-path",
-            cache.to_str().unwrap(),
-        ],
-    )
+fn run_suggest_fix(cwd: &Path, cache: &Path, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "--min-age-days",
+        "30",
+        "--suggest-fix",
+        "--cache-path",
+        cache.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    run_oxidate(cwd, &args)
 }
 
-fn edit_cache(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
-    let mut cache: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+fn suggestions_json(cwd: &Path, cache: &Path, lockfile: &str) -> Value {
+    let output = run_suggest_fix(cwd, cache, &[lockfile, "--format", "json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn edit_cache(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut cache: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     edit(&mut cache);
     fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
 }
@@ -47,13 +59,13 @@ fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
     for (name, locked, locked_age, versions) in entries {
         publish_dates.insert(
             format!("{name}/{locked}"),
-            serde_json::Value::String((now - Duration::days(*locked_age)).to_rfc3339()),
+            json!(now - Duration::days(*locked_age)),
         );
         all_versions.insert(
             (*name).to_string(),
-            serde_json::json!({
+            json!({
                 "fetched_at": now,
-                "versions": versions.iter().map(|(version, age)| serde_json::json!({
+                "versions": versions.iter().map(|(version, age)| json!({
                     "num": version,
                     "created_at": now - Duration::days(*age),
                     "yanked": false,
@@ -62,7 +74,7 @@ fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
         );
         index_records.insert(
             (*name).to_string(),
-            serde_json::json!({
+            json!({
                 "fetched_at": now,
                 "records": [{ "vers": locked, "yanked": false, "deps": [] }],
             }),
@@ -72,7 +84,7 @@ fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
     let path = dir.join("responses.json");
     fs::write(
         &path,
-        serde_json::to_vec(&serde_json::json!({
+        serde_json::to_vec(&json!({
             "version": 1,
             "publish_dates": publish_dates,
             "all_versions": all_versions,
@@ -84,19 +96,26 @@ fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
     path
 }
 
-fn copied_fixture() -> TempDir {
-    let temp = tempdir().unwrap();
+fn copy_fixture(dir: &Path) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/suggest_fix_e2e");
-    fs::create_dir(temp.path().join("app")).unwrap();
+    fs::create_dir_all(dir.join("app")).unwrap();
     // Cargo omits nested packages from the published archive.
     for file in ["Cargo.toml.in", "Cargo.lock", "app/Cargo.toml.in"] {
-        fs::copy(
-            fixture.join(file),
-            temp.path().join(file.trim_end_matches(".in")),
-        )
-        .unwrap();
+        fs::copy(fixture.join(file), dir.join(file.trim_end_matches(".in"))).unwrap();
     }
+}
+
+fn copied_fixture() -> TempDir {
+    let temp = tempdir().unwrap();
+    copy_fixture(temp.path());
     temp
+}
+
+fn set_gamma_requirement(cache: &Path, requirement: &str) {
+    edit_cache(cache, |data| {
+        data["index_records"]["consumer"]["records"][0]["deps"] =
+            json!([{"name": "gamma", "req": requirement}]);
+    });
 }
 
 fn mixed_cache(dir: &Path, gamma_requirement: &str) -> PathBuf {
@@ -110,10 +129,7 @@ fn mixed_cache(dir: &Path, gamma_requirement: &str) -> PathBuf {
             ("consumer", "2.0.0", 100, vec![("2.0.0", 100)]),
         ],
     );
-    edit_cache(&cache, |cache| {
-        cache["index_records"]["consumer"]["records"][0]["deps"] =
-            serde_json::json!([{"name": "gamma", "req": gamma_requirement}]);
-    });
+    set_gamma_requirement(&cache, gamma_requirement);
     cache
 }
 
@@ -123,7 +139,7 @@ fn suggest_fix_cli_reports_mixed_outcomes_and_preserves_project_files() {
     let cache = mixed_cache(project.path(), "^1.5");
     let manifest_before = fs::read(project.path().join("Cargo.toml")).unwrap();
     let lock_before = fs::read(project.path().join("Cargo.lock")).unwrap();
-    let output = run_suggest_fix(project.path(), &cache);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -188,23 +204,10 @@ fn suggest_fix_cli_reports_excluded_lower_versions_as_no_eligible_downgrade() {
             ],
         );
         edit_cache(&cache, |cache| {
-            cache["all_versions"]["delta"]["versions"][1]["yanked"] = serde_json::json!(yanked);
+            cache["all_versions"]["delta"]["versions"][1]["yanked"] = json!(yanked);
         });
 
-        let cache_path = cache.to_str().unwrap();
-        let args = [
-            &[
-                "--min-age-days",
-                "30",
-                "--suggest-fix",
-                "--cache-path",
-                cache_path,
-            ][..],
-            extra_args,
-        ]
-        .concat();
-        let output = run_oxidate(project.path(), &args);
-
+        let output = run_suggest_fix(project.path(), &cache, extra_args);
         assert_eq!(output.status.code(), Some(1), "candidate {candidate}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(
@@ -227,7 +230,7 @@ fn suggest_fix_cli_reports_excluded_lower_versions_as_no_eligible_downgrade() {
 fn suggest_fix_cli_retains_best_effort_qualification() {
     let project = copied_fixture();
     let cache = mixed_cache(project.path(), "not a requirement");
-    let output = run_suggest_fix(project.path(), &cache);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -298,7 +301,7 @@ fn suggest_fix_over_a_compliant_registry_package_prints_no_command() {
             ("consumer", "2.0.0", 100, vec![]),
         ],
     );
-    let output = run_suggest_fix(project.path(), &cache);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(0));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -320,87 +323,31 @@ fn suggest_fix_without_min_age_days_is_a_usage_error() {
 #[cfg(unix)]
 #[test]
 fn suggest_fix_uses_manifest_beside_the_symlinks_real_lockfile() {
-    // The decoy's manifest would let the downgrade through. Both the
-    // requirement check and the printed command must follow the symlink.
     let project = tempdir().unwrap();
-    let real_dir = project.path().join("team's $project");
-    let decoy_dir = project.path().join("decoy");
-    fs::create_dir_all(&real_dir).unwrap();
-    fs::create_dir_all(&decoy_dir).unwrap();
-
-    fs::write(
-        real_dir.join("Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nalpha = \"^1.5\"\n",
-    )
-    .unwrap();
-    fs::write(
+    let real_dir = project.path().join("real");
+    copy_fixture(&real_dir);
+    fs::write(project.path().join("Cargo.toml"), "[workspace]").unwrap();
+    std::os::unix::fs::symlink(
         real_dir.join("Cargo.lock"),
-        r#"version = 4
-
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = [
- "alpha",
-]
-
-[[package]]
-name = "alpha"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0000000000000000000000000000000000000000000000000000000000000000"
-"#,
+        project.path().join("Cargo.lock"),
     )
     .unwrap();
+    let cache = mixed_cache(project.path(), "^1.5");
 
-    fs::write(
-        decoy_dir.join("Cargo.toml"),
-        "[package]\nname = \"decoy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    std::os::unix::fs::symlink(real_dir.join("Cargo.lock"), decoy_dir.join("Cargo.lock")).unwrap();
-
-    let cache = write_cache(
-        project.path(),
-        &[("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)])],
-    );
-    let args = [
-        "decoy/Cargo.lock",
-        "--min-age-days",
-        "30",
-        "--suggest-fix",
-        "--cache-path",
-        cache.to_str().unwrap(),
-    ];
-    let output = run_oxidate(project.path(), &args);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
-        !stdout.contains("cargo update -p alpha@1.5.0 --precise 1.4.0"),
-        "forbidden downgrade command was suggested; stdout was:\n{stdout}"
+        stdout.contains(
+            "cargo update -p alpha@1.5.0 --precise 1.4.0 --manifest-path real/Cargo.toml"
+        ),
+        "{stdout}"
     );
+    // Only the real manifest pins beta.
     assert!(
-        stdout.contains("Downgrade blocked by dependency requirements for alpha@1.5.0")
-            && stdout.contains("Cargo.toml")
-            && stdout.contains("^1.5"),
-        "expected the real manifest's restriction on alpha to be reported; stdout was:\n{stdout}"
-    );
-
-    fs::write(
-        real_dir.join("Cargo.toml"),
-        r#"[package]
-name = "app"
-version = "0.1.0"
-
-[dependencies]
-alpha = "1"
-"#,
-    )
-    .unwrap();
-    let output = run_oxidate(project.path(), &args);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.contains(r#"--manifest-path 'team'\''s $project/Cargo.toml'"#),
+        stdout.contains(
+            "for beta@1.5.0: newest eligible version is 1.4.0, but app/Cargo.toml requires ^1.5"
+        ),
         "{stdout}"
     );
 }
@@ -423,7 +370,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         project.path(),
         &[("alpha", "1.5.0", 2, vec![("1.4.0", 80)])],
     );
-    let output = run_suggest_fix(project.path(), &cache);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -440,21 +387,7 @@ fn a_snapshot_cannot_suggest_an_update_to_the_active_lockfile() {
         project.path().join("snapshot.lock"),
     )
     .unwrap();
-    let output = run_oxidate(
-        project.path(),
-        &[
-            "snapshot.lock",
-            "--min-age-days",
-            "30",
-            "--suggest-fix",
-            "--format",
-            "json",
-            "--cache-path",
-            cache.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json = suggestions_json(project.path(), &cache, "snapshot.lock");
     let suggestion = &json["suggestions"][0];
     assert_eq!(suggestion["kind"], "unavailable");
     assert!(
@@ -516,7 +449,7 @@ fn write_local_registry(registry: &Path, name: &str, version: &str) {
         .collect::<String>();
     let shard = registry.join("index").join(&name[..2]).join(&name[2..4]);
     fs::create_dir_all(&shard).unwrap();
-    let entry = serde_json::json!({"name": name, "vers": version, "deps": [], "cksum": checksum, "features": {}, "yanked": false});
+    let entry = json!({"name": name, "vers": version, "deps": [], "cksum": checksum, "features": {}, "yanked": false});
     use std::io::Write;
     fs::OpenOptions::new()
         .create(true)
@@ -539,7 +472,12 @@ fn printed_command_updates_only_the_selected_workspace_and_registry_package() {
     let root = tempdir().unwrap();
     let registry = root.path().join("registry");
     let parent = root.path().join("parent");
-    let project = parent.join("nested");
+    let nested = if cfg!(unix) {
+        "-team's $project"
+    } else {
+        "nested"
+    };
+    let project = parent.join(nested);
     let cargo_home = root.path().join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     write_local_registry(&registry, "semver", "1.0.28");
@@ -622,15 +560,8 @@ semver-path = { package = "semver", path = "vendor-semver" }
         &project,
         &[("semver", "1.0.28", 2, vec![("1.0.28", 2), ("1.0.27", 80)])],
     );
-    let args = [
-        "nested/Cargo.lock",
-        "--min-age-days",
-        "30",
-        "--suggest-fix",
-        "--cache-path",
-        cache.to_str().unwrap(),
-    ];
-    let output = run_oxidate(&parent, &args);
+    let lockfile = format!("./{nested}/Cargo.lock");
+    let output = run_suggest_fix(&parent, &cache, &[&lockfile]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -641,18 +572,22 @@ semver-path = { package = "semver", path = "vendor-semver" }
         .lines()
         .find(|line| line.trim_start().starts_with("cargo update "))
         .unwrap_or_else(|| panic!("a rendered cargo update command; stdout was:\n{stdout}"));
-    let json_output = run_oxidate(&parent, &[&args[..], &["--format", "json"]].concat());
-    assert_eq!(json_output.status.code(), Some(1));
-    let json: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    let json = suggestions_json(&parent, &cache, &lockfile);
     assert_eq!(json["suggestions"][0]["command"], command.trim());
+    assert!(command.contains("#semver@1.0.28"), "{command}");
 
-    let args: Vec<_> = command.split_whitespace().skip(1).collect();
-    assert!(
-        args.iter().any(|arg| arg.contains('#')),
-        "expected source-qualified package spec: {command}"
-    );
+    // Exercise the printed quoting with a known, local project and registry.
+    #[cfg(unix)]
+    let applied = Command::new("sh")
+        .args(["-c", command])
+        .current_dir(&parent)
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .unwrap();
+    #[cfg(not(unix))]
     let applied = isolated_cargo(&parent, &cargo_home)
-        .args(args)
+        .args(command.split_whitespace().skip(1))
         .arg("--offline")
         .output()
         .unwrap();
@@ -683,48 +618,30 @@ fn assert_only_the_registry_package_was_downgraded(project: &Path) {
     );
 }
 
-#[test]
-fn suggest_fix_cli_qualifies_an_ambiguous_blocker_in_text_and_json() {
-    // `consumer 2.0.0` is locked from both crates.io and a git source, so the
-    // blocker's abbreviated `consumer 2.0.0` would not identify which one
-    // pins `gamma`.
+// Only the registry consumer can block gamma. The git consumer is unverified.
+fn ambiguous_consumers(requirement: &str) -> (TempDir, PathBuf) {
     let project = tempdir().unwrap();
-    fs::write(
-        project.path().join("Cargo.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
+    fs::write(project.path().join("Cargo.toml"), "[workspace]").unwrap();
     fs::write(
         project.path().join("Cargo.lock"),
         r#"version = 4
 
 [[package]]
-name = "app"
-version = "0.1.0"
-dependencies = [
- "consumer 2.0.0 (git+https://example.com/consumer#0000000000000000000000000000000000000000)",
- "consumer 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
-]
-
-[[package]]
 name = "consumer"
 version = "2.0.0"
 source = "git+https://example.com/consumer#0000000000000000000000000000000000000000"
+dependencies = ["gamma"]
 
 [[package]]
 name = "consumer"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0000000000000000000000000000000000000000000000000000000000000000"
-dependencies = [
- "gamma",
-]
+dependencies = ["gamma"]
 
 [[package]]
 name = "gamma"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 "#,
     )
     .unwrap();
@@ -735,131 +652,46 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
             ("consumer", "2.0.0", 100, vec![("2.0.0", 100)]),
         ],
     );
-    edit_cache(&cache, |cache| {
-        cache["index_records"]["consumer"]["records"][0]["deps"] =
-            serde_json::json!([{"name": "gamma", "req": "^1.5"}]);
-    });
+    set_gamma_requirement(&cache, requirement);
+    (project, cache)
+}
+
+#[test]
+fn suggest_fix_cli_qualifies_an_ambiguous_blocker_in_text_and_json() {
+    let (project, cache) = ambiguous_consumers("^1.5");
     let spec = "registry+https://github.com/rust-lang/crates.io-index#consumer";
 
-    let output = run_suggest_fix(project.path(), &cache);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout.contains(&format!("but {spec}@2.0.0 requires ^1.5\n")),
-        "stdout was:\n{stdout}"
+        "{stdout}"
     );
 
-    let output = run_oxidate(
-        project.path(),
-        &[
-            "--min-age-days",
-            "30",
-            "--suggest-fix",
-            "--format",
-            "json",
-            "--cache-path",
-            cache.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json = suggestions_json(project.path(), &cache, "Cargo.lock");
     let blocker = &json["suggestions"][0]["blocker"];
-    assert_eq!(blocker["kind"], "package", "json was:\n{json:#}");
-    assert_eq!(blocker["version"], "2.0.0", "json was:\n{json:#}");
-    assert_eq!(blocker["package_spec"], spec, "json was:\n{json:#}");
+    assert_eq!(blocker["kind"], "package");
+    assert_eq!(blocker["version"], "2.0.0");
+    assert_eq!(blocker["package_spec"], spec);
 }
 
 #[test]
 fn suggest_fix_cli_labels_an_ambiguous_unverified_dependent_by_spec() {
-    // crates.io `app 1.0.0` is verified through its index record, while the
-    // git `app 1.0.0` cannot be, and shares its name and version. Only the git
-    // one's label must be source-qualified, with a single `#`.
-    let project = tempdir().unwrap();
-    fs::write(
-        project.path().join("Cargo.toml"),
-        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    let git = "git+https://example.com/app#0000000000000000000000000000000000000000";
-    let registry = "registry+https://github.com/rust-lang/crates.io-index";
-    let checksum = "0".repeat(64);
-    fs::write(
-        project.path().join("Cargo.lock"),
-        format!(
-            r#"version = 4
+    let (project, cache) = ambiguous_consumers("^1.0");
+    let label = "git+https://example.com/consumer#consumer";
 
-[[package]]
-name = "root"
-version = "0.1.0"
-dependencies = [
- "app 1.0.0 ({git})",
- "app 1.0.0 ({registry})",
-]
-
-[[package]]
-name = "app"
-version = "1.0.0"
-source = "{git}"
-dependencies = [
- "gamma",
-]
-
-[[package]]
-name = "app"
-version = "1.0.0"
-source = "{registry}"
-checksum = "{checksum}"
-dependencies = [
- "gamma",
-]
-
-[[package]]
-name = "gamma"
-version = "1.5.0"
-source = "{registry}"
-checksum = "{checksum}"
-"#
-        ),
-    )
-    .unwrap();
-    let cache = write_cache(
-        project.path(),
-        &[
-            ("gamma", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("app", "1.0.0", 100, vec![("1.0.0", 100)]),
-        ],
-    );
-    edit_cache(&cache, |cache| {
-        cache["index_records"]["app"]["records"][0]["deps"] =
-            serde_json::json!([{"name": "gamma", "req": "^1.0"}]);
-    });
-    let label = "git+https://example.com/app#app";
-
-    let output = run_suggest_fix(project.path(), &cache);
+    let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout.contains(&format!("(requirement of {label} unverified)")),
-        "stdout was:\n{stdout}"
+        "{stdout}"
     );
 
-    let output = run_oxidate(
-        project.path(),
-        &[
-            "--min-age-days",
-            "30",
-            "--suggest-fix",
-            "--format",
-            "json",
-            "--cache-path",
-            cache.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json = suggestions_json(project.path(), &cache, "Cargo.lock");
     assert_eq!(
         json["suggestions"][0]["unverified_dependents"],
-        serde_json::json!([label]),
-        "json was:\n{json:#}"
+        json!([label])
     );
 }
