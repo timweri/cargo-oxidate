@@ -46,7 +46,7 @@ The Action caches responses by default. Set [`cache-responses`](https://github.c
 ## Suggest downgrades
 
 ```sh
-cargo oxidate --min-age-days 14 --suggest-fix
+cargo oxidate --min-age-days 14 --max-age-days 730 --suggest-fix
 ```
 
 For each release that’s too new, `--suggest-fix` looks for the newest eligible downgrade.
@@ -76,7 +76,7 @@ when the tool cannot confirm they are active.
 The CLI spaces crates.io API requests one second apart. Caching speeds up repeat checks.
 
 ```sh
-cargo oxidate --min-age-days 14 --cache-path .cache/oxidate.json
+cargo oxidate --min-age-days 14 --max-age-days 730 --cache-path .cache/oxidate.json
 ```
 
 You can also set `CARGO_OXIDATE_CACHE_PATH`. Use a regular file.
