@@ -131,9 +131,9 @@ impl ResponseCache {
         self.dirty = true;
     }
 
-    pub fn get_index_records(&self, name: &str, max_age: Duration) -> Option<Vec<IndexRecord>> {
+    pub fn get_index_records(&self, name: &str, max_age: Duration) -> Option<&[IndexRecord]> {
         let entry = self.data.index_records.get(name)?;
-        (Utc::now() - entry.fetched_at <= max_age).then(|| entry.records.clone())
+        (Utc::now() - entry.fetched_at <= max_age).then_some(entry.records.as_slice())
     }
 
     pub fn set_index_records(&mut self, name: &str, records: Vec<IndexRecord>) {

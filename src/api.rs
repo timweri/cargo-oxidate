@@ -378,47 +378,32 @@ impl<T: Transport> CratesIoClient<T> {
             .collect()
     }
 
-    /// Fetches every published version's index record for `name` from the
-    /// crates.io sparse index — one line of JSON per version, each listing
-    /// that version's own dependency requirements. An unknown crate yields
-    /// an empty vector rather than an error.
-    ///
-    /// A lookup first consults a per-run memo of index records already
-    /// fetched successfully in this process, keyed by crate name; a memo
-    /// hit is returned as-is, with no age check. Otherwise, a persisted
-    /// cache entry satisfies the lookup only when it is fresh and contains
-    /// a record whose `vers` equals `needed_version`; a non-empty entry
-    /// that lacks that version (e.g. a dependent published after the
-    /// cache entry was written) is treated as a miss, same as an empty
-    /// entry. A miss falls through to the network, and a successful fetch
-    /// is written to both the memo and the persisted cache.
-    ///
-    /// Unlike the other two fetches, this one is not subject to the
-    /// crates.io API's inter-request pacing: the sparse index is a static
-    /// endpoint outside that rate limit.
+    /// A live sparse-index response is authoritative for this run, even
+    /// when empty. A persisted response must be fresh and contain the
+    /// requested version. The static index is outside API pacing.
     pub fn fetch_index_record(
         &mut self,
         name: &str,
         needed_version: &str,
-    ) -> Result<Vec<IndexRecord>, FetchError> {
+    ) -> Result<Option<IndexRecord>, FetchError> {
+        let select =
+            |records: &[IndexRecord]| records.iter().find(|r| r.vers == needed_version).cloned();
         if let Some(records) = self.fetched_index_records.get(name) {
-            return Ok(records.clone());
+            return Ok(select(records));
         }
-
-        if let Some(records) = self.cache.get_index_records(name, self.cache_max_age)
-            && records.iter().any(|r| r.vers == needed_version)
+        if let Some(record) = self
+            .cache
+            .get_index_records(name, self.cache_max_age)
+            .and_then(select)
         {
-            return Ok(records);
+            return Ok(Some(record));
         }
 
-        self.with_retry(|client| {
-            let result = client.fetch_index_record_uncached(name)?;
-            client.cache.set_index_records(name, result.clone());
-            client
-                .fetched_index_records
-                .insert(name.to_string(), result.clone());
-            Ok(result)
-        })
+        let records = self.with_retry(|client| client.fetch_index_record_uncached(name))?;
+        let selected = select(&records);
+        self.cache.set_index_records(name, records.clone());
+        self.fetched_index_records.insert(name.to_string(), records);
+        Ok(selected)
     }
 }
 
@@ -731,20 +716,32 @@ mod tests {
         );
 
         let mut client = fast_client(transport);
-        let records = client.fetch_index_record("serde", "1.0.0").unwrap();
+        let first = client
+            .fetch_index_record("serde", "1.0.0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.vers, "1.0.0");
+        assert!(!first.yanked);
+        assert_eq!(first.deps.len(), 1);
+        assert_eq!(first.deps[0].name, "quote");
+        assert_eq!(first.deps[0].req, "^1.0");
+        assert_eq!(first.deps[0].kind, None);
+        assert_eq!(first.deps[0].package, None);
 
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].vers, "1.0.0");
-        assert!(!records[0].yanked);
-        assert_eq!(records[0].deps.len(), 1);
-        assert_eq!(records[0].deps[0].name, "quote");
-        assert_eq!(records[0].deps[0].req, "^1.0");
-        assert_eq!(records[0].deps[0].kind, None);
-        assert_eq!(records[0].deps[0].package, None);
-
-        assert_eq!(records[1].vers, "1.0.1");
-        assert!(records[1].yanked);
-        assert!(records[1].deps.is_empty());
+        let second = client
+            .fetch_index_record("serde", "1.0.1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.vers, "1.0.1");
+        assert!(second.yanked);
+        assert!(second.deps.is_empty());
+        assert!(
+            client
+                .fetch_index_record("serde", "1.0.2")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(client.transport.call_count(), 1);
     }
 
     #[test]
@@ -759,8 +756,8 @@ mod tests {
 
             let mut client = fast_client(transport);
             for version in ["1.0.0", "2.0.0"] {
-                let records = client.fetch_index_record("empty-index", version).unwrap();
-                assert!(records.is_empty());
+                let record = client.fetch_index_record("empty-index", version).unwrap();
+                assert!(record.is_none());
             }
             assert_eq!(client.transport.call_count(), 1);
         }
@@ -787,7 +784,7 @@ mod tests {
             first_client
                 .fetch_index_record("does-not-exist", "1.0.0")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         first_client.finish();
 
@@ -803,7 +800,7 @@ mod tests {
             second_client
                 .fetch_index_record("does-not-exist", "2.0.0")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         assert_eq!(second_client.transport.call_count(), 1);
     }
@@ -824,7 +821,7 @@ mod tests {
             client
                 .fetch_index_record("retryable", "1.0.0")
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         assert_eq!(client.transport.call_count(), 2);
     }
@@ -837,9 +834,8 @@ mod tests {
             .cache
             .set_index_records("serde", vec![record("1.0.0")]);
 
-        let records = client.fetch_index_record("serde", "1.0.0").unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].vers, "1.0.0");
+        let record = client.fetch_index_record("serde", "1.0.0").unwrap();
+        assert_eq!(record.unwrap().vers, "1.0.0");
         assert_eq!(client.transport.call_count(), 0);
     }
 
@@ -860,9 +856,8 @@ mod tests {
             .set_index_records("serde", vec![record("1.0.0")]);
 
         for _ in 0..2 {
-            let records = client.fetch_index_record("serde", "1.0.1").unwrap();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].vers, "1.0.1");
+            let record = client.fetch_index_record("serde", "1.0.1").unwrap();
+            assert_eq!(record.unwrap().vers, "1.0.1");
         }
         assert_eq!(client.transport.call_count(), 1);
     }
@@ -883,9 +878,8 @@ mod tests {
         let mut client = CratesIoClient::with_transport(transport, None, 0, instant_policy(3));
 
         for _ in 0..2 {
-            let records = client.fetch_index_record("serde", "1.0.0").unwrap();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].vers, "1.0.0");
+            let record = client.fetch_index_record("serde", "1.0.0").unwrap();
+            assert_eq!(record.unwrap().vers, "1.0.0");
         }
         assert_eq!(client.transport.call_count(), 1);
     }

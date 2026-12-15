@@ -417,15 +417,7 @@ fn registry_dependent_constraints<T: Transport>(
     source: Option<&str>,
 ) -> RegistryConstraints {
     // Without a readable index record for the dependent, nothing can be enforced.
-    let record = client
-        .fetch_index_record(&dependent.name, &dependent.version)
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|record| record.vers == dependent.version)
-        });
-    let Some(record) = record else {
+    let Ok(Some(record)) = client.fetch_index_record(&dependent.name, &dependent.version) else {
         return RegistryConstraints {
             constraints: Vec::new(),
             unverified: true,
