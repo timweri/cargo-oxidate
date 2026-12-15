@@ -549,6 +549,26 @@ fn unavailable_outcome_for_a_failed_versions_fetch_carries_the_qualified_spec() 
 }
 
 #[test]
+fn a_missing_versions_listing_makes_the_suggestion_unavailable() {
+    let transport = FakeTransport::default();
+    transport.push(
+        &versions_url("serde"),
+        ScriptedResponse::Http(404, String::new()),
+    );
+    let outcomes = suggestions(
+        transport,
+        &[too_new("serde", "1.5.0")],
+        &[pkg("serde", "1.5.0", &[])],
+        &[],
+    );
+
+    let warning = crate::unavailable_warning(&outcomes[0]).expect("missing versions warning");
+    assert_eq!(warning.package.as_deref(), Some("serde"));
+    assert_eq!(warning.version.as_deref(), Some("1.5.0"));
+    assert!(warning.message.contains("404"));
+}
+
+#[test]
 fn no_eligible_versions_skips_dependent_lookups() {
     let transport = FakeTransport::default();
     transport.versions("serde", &[("1.5.0", 1), ("1.4.0", 2)]);

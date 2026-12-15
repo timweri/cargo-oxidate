@@ -341,7 +341,8 @@ impl<T: Transport> CratesIoClient<T> {
         let url = format!("https://crates.io/api/v1/crates/{name}");
         let subject = format!("fetching versions for {name}");
         let data: Option<CrateResponse> = self.fetch_json(&url, &subject)?;
-        Ok(data.map(|d| d.versions).unwrap_or_default())
+        data.map(|d| d.versions)
+            .ok_or_else(|| FetchError::Permanent(format!("HTTP 404 {subject}")))
     }
 
     pub fn fetch_all_versions(&mut self, name: &str) -> Result<Vec<CrateVersionInfo>, FetchError> {
