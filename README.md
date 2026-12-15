@@ -72,6 +72,9 @@ Repeat runs can reuse crates.io API responses by passing `--cache-path`:
 cargo oxidate --cache-path .cache/oxidate.json --min-age-days 14
 ```
 
+If an existing file cannot be read as a supported cache, the check warns and leaves it untouched.
+Choose a new cache path to save responses in that case.
+
 Per-version publish dates are cached indefinitely (they're immutable on crates.io). Per-crate version listings expire after `--cache-max-age-hours` (default 24h) so newly published versions are picked up.
 
 To respect the crates.io API rate limit, requests are spaced one second apart, so a cold-cache run takes about one second per crate.

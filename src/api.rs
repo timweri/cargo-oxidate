@@ -531,7 +531,6 @@ mod tests {
     fn finish_returns_cache_save_warning_without_failing_the_lookup() {
         let dir = tempdir().unwrap();
         let blocking_parent = dir.path().join("not-a-directory");
-        std::fs::write(&blocking_parent, "file").unwrap();
         let cache_path = blocking_parent.join("responses.json");
         let url = version_url("serde", "1.0.0");
         let transport = FakeTransport::default();
@@ -548,6 +547,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        std::fs::write(&blocking_parent, "file").unwrap();
         let warning = client
             .finish()
             .expect("cache save failure should be reported");
