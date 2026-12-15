@@ -430,6 +430,7 @@ pub(crate) mod test_support {
     use super::{HttpResponse, Transport, TransportError};
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
+    use std::time::Instant;
 
     pub(crate) enum ScriptedResponse {
         Http(u16, String),
@@ -442,7 +443,7 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub(crate) struct FakeTransport {
         responses: RefCell<HashMap<String, VecDeque<ScriptedResponse>>>,
-        calls: RefCell<Vec<String>>,
+        pub(super) calls: RefCell<Vec<Instant>>,
     }
 
     impl FakeTransport {
@@ -461,7 +462,7 @@ pub(crate) mod test_support {
 
     impl Transport for FakeTransport {
         fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
-            self.calls.borrow_mut().push(url.to_string());
+            self.calls.borrow_mut().push(Instant::now());
 
             let mut responses = self.responses.borrow_mut();
             let queued = responses
@@ -625,6 +626,27 @@ mod tests {
             assert!(matches!(result, Err(FetchError::Retryable(_))));
             assert_eq!(client.transport.call_count(), retry_count as usize);
         }
+    }
+
+    #[test]
+    fn default_policy_spaces_uncached_api_requests_by_at_least_one_second() {
+        let transport = FakeTransport::default();
+        transport.push(
+            &version_url("serde", "1.0.0"),
+            ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
+        );
+        transport.push(
+            &versions_url("serde"),
+            ScriptedResponse::Http(200, r#"{"versions":[]}"#.into()),
+        );
+        let mut client =
+            CratesIoClient::with_transport(transport, None, 24, RetryPolicy::default());
+
+        client.fetch_publish_date("serde", "1.0.0").unwrap();
+        client.fetch_all_versions("serde").unwrap();
+
+        let calls = client.transport.calls.borrow();
+        assert!(calls[1].duration_since(calls[0]) >= Duration::from_secs(1));
     }
 
     #[test]
