@@ -2,7 +2,6 @@ use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
@@ -87,7 +86,7 @@ pub fn sparse_index_path(name: &str) -> String {
 pub enum FetchError {
     /// Retryable: network timeout, connection error, 429, 5xx
     Retryable(String),
-    /// Permanent: 4xx (other than 404/429), parse errors
+    /// Permanent: non-retryable client errors, missing version listings, parse errors
     Permanent(String),
 }
 
@@ -193,9 +192,6 @@ pub struct CratesIoClient<T: Transport = UreqTransport> {
     cache: ResponseCache,
     cache_max_age: ChronoDuration,
     retry_policy: RetryPolicy,
-    /// Per-run memo of successfully fetched index records, keyed by crate
-    /// name. Confined to this process; never persisted.
-    fetched_index_records: HashMap<String, Vec<IndexRecord>>,
 }
 
 impl CratesIoClient<UreqTransport> {
@@ -221,7 +217,6 @@ impl<T: Transport> CratesIoClient<T> {
             cache: ResponseCache::load(cache_path),
             cache_max_age: ChronoDuration::hours(cache_max_age_hours as i64),
             retry_policy,
-            fetched_index_records: HashMap::new(),
         }
     }
 
@@ -231,10 +226,7 @@ impl<T: Transport> CratesIoClient<T> {
 
     /// Saves the cache and returns any save error as a warning.
     pub fn finish(self) -> Option<CacheWarning> {
-        self.cache
-            .save()
-            .err()
-            .map(|error| self.cache.save_warning(error))
+        self.cache.save().err()
     }
 
     /// Sleeps for the inter-request rate limit window. Called only from the
@@ -245,8 +237,7 @@ impl<T: Transport> CratesIoClient<T> {
 
     /// Issues a GET, classifies HTTP errors, and parses JSON.
     ///
-    /// Returns `Ok(None)` on HTTP 404 — this is hardcoded; callers that need a
-    /// different 404 policy must wrap or replace this helper.
+    /// Each endpoint decides how to interpret a 404 (`Ok(None)`).
     ///
     /// `subject` is the trailing fragment used in every error message
     /// (`"Network error {subject}: …"`, `"Rate limited {subject}"`, …,
@@ -389,21 +380,16 @@ impl<T: Transport> CratesIoClient<T> {
     ) -> Result<Option<IndexRecord>, FetchError> {
         let select =
             |records: &[IndexRecord]| records.iter().find(|r| r.vers == needed_version).cloned();
-        if let Some(records) = self.fetched_index_records.get(name) {
-            return Ok(select(records));
-        }
-        if let Some(record) = self
-            .cache
-            .get_index_records(name, self.cache_max_age)
-            .and_then(select)
-        {
-            return Ok(Some(record));
+        if let Some(entry) = self.cache.get_index_records(name, self.cache_max_age) {
+            let selected = select(&entry.records);
+            if entry.fetched_this_run || selected.is_some() {
+                return Ok(selected);
+            }
         }
 
         let records = self.with_retry(|client| client.fetch_index_record_uncached(name))?;
         let selected = select(&records);
-        self.cache.set_index_records(name, records.clone());
-        self.fetched_index_records.insert(name.to_string(), records);
+        self.cache.set_index_records(name, records);
         Ok(selected)
     }
 }
@@ -766,44 +752,26 @@ mod tests {
 
     #[test]
     fn empty_sparse_index_result_is_refetched_by_a_new_client() {
-        // A new client opened against a cache file holding an empty entry
-        // must not treat that entry as a hit: it issues a request rather
-        // than reusing the stale empty result.
         let dir = tempdir().unwrap();
-        let cache_path = dir.path().join("cache.json");
-        let url = index_url("does-not-exist");
-        let first_transport = FakeTransport::default();
-        first_transport.push(&url, ScriptedResponse::Http(404, String::new()));
-
-        let mut first_client = CratesIoClient::with_transport(
-            first_transport,
-            Some(&cache_path),
-            24,
-            instant_policy(1),
-        );
-        assert!(
-            first_client
-                .fetch_index_record("does-not-exist", "1.0.0")
-                .unwrap()
-                .is_none()
-        );
-        first_client.finish();
-
-        let second_transport = FakeTransport::default();
-        second_transport.push(&url, ScriptedResponse::Http(404, String::new()));
-        let mut second_client = CratesIoClient::with_transport(
-            second_transport,
-            Some(&cache_path),
-            24,
-            instant_policy(1),
-        );
-        assert!(
-            second_client
-                .fetch_index_record("does-not-exist", "2.0.0")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(second_client.transport.call_count(), 1);
+        let path = dir.path().join("cache.json");
+        for version in ["1.0.0", "2.0.0"] {
+            let transport = FakeTransport::default();
+            transport.push(
+                &index_url("empty"),
+                ScriptedResponse::Http(404, String::new()),
+            );
+            let mut client =
+                CratesIoClient::with_transport(transport, Some(&path), 24, instant_policy(1));
+            assert!(
+                client
+                    .fetch_index_record("empty", version)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(client.transport.call_count(), 1);
+            assert!(client.finish().is_none());
+            assert!(path.is_file());
+        }
     }
 
     #[test]
@@ -828,47 +796,41 @@ mod tests {
     }
 
     #[test]
-    fn fetch_index_record_cache_hit_issues_no_request() {
-        let transport = FakeTransport::default();
-        let mut client = fast_client(transport);
-        client
-            .cache
-            .set_index_records("serde", vec![record("1.0.0")]);
+    fn a_saved_index_is_refreshed_only_when_the_requested_version_is_missing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = ResponseCache::load(Some(&path));
+        cache.set_index_records("serde", vec![record("1.0.0")]);
+        cache.save().unwrap();
 
-        let record = client.fetch_index_record("serde", "1.0.0").unwrap();
-        assert_eq!(record.unwrap().vers, "1.0.0");
-        assert_eq!(client.transport.call_count(), 0);
-    }
-
-    #[test]
-    fn fetch_index_record_missing_version_is_refetched_once_per_run() {
-        // A non-empty cached entry that lacks the needed version is fetched
-        // once per run across repeated lookups, not once per lookup.
-        let url = index_url("serde");
         let transport = FakeTransport::default();
         transport.push(
-            &url,
-            ScriptedResponse::Http(200, r#"{"vers":"1.0.1","yanked":false}"#.to_string()),
+            &index_url("serde"),
+            ScriptedResponse::Http(200, r#"{"vers":"1.0.1"}"#.into()),
         );
+        let mut client =
+            CratesIoClient::with_transport(transport, Some(&path), 24, instant_policy(1));
 
-        let mut client = fast_client(transport);
-        client
-            .cache
-            .set_index_records("serde", vec![record("1.0.0")]);
+        let saved = client.fetch_index_record("serde", "1.0.0").unwrap();
+        assert_eq!(saved.unwrap().vers, "1.0.0");
+        assert_eq!(client.transport.call_count(), 0);
 
         for _ in 0..2 {
-            let record = client.fetch_index_record("serde", "1.0.1").unwrap();
-            assert_eq!(record.unwrap().vers, "1.0.1");
+            let live = client.fetch_index_record("serde", "1.0.1").unwrap();
+            assert_eq!(live.unwrap().vers, "1.0.1");
         }
+        // The new response supersedes the saved one, even for a missing version.
+        assert!(
+            client
+                .fetch_index_record("serde", "1.0.0")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(client.transport.call_count(), 1);
     }
 
     #[test]
-    fn fetch_index_record_memo_holds_records_even_with_zero_cache_age() {
-        // With `cache_max_age_hours = 0`, two lookups in one run issue one
-        // request and both return the real records. This must fail if the
-        // memo were a name set that re-reads the cache, since a
-        // just-written cache entry would then be judged expired.
+    fn live_index_records_are_reused_even_with_zero_cache_age() {
         let url = index_url("serde");
         let transport = FakeTransport::default();
         transport.push(

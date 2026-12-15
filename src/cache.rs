@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use std::fs;
+use std::io::{BufWriter, ErrorKind};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
@@ -26,84 +27,129 @@ struct AllVersionsEntry {
 }
 
 #[derive(Serialize, Deserialize)]
-struct IndexRecordsEntry {
+pub(crate) struct IndexRecordsEntry {
     fetched_at: DateTime<Utc>,
-    records: Vec<IndexRecord>,
+    pub records: Vec<IndexRecord>,
+    // A live response is authoritative until this process exits, even at zero TTL.
+    #[serde(skip)]
+    pub fetched_this_run: bool,
 }
 
 pub struct ResponseCache {
-    path: Option<PathBuf>,
-    original: Option<String>,
+    file: Option<CacheFile>,
     data: CacheData,
     dirty: bool,
     load_warning: Option<CacheWarning>,
 }
 
+/// Only a missing file or a supported cache can be written.
+struct CacheFile {
+    path: PathBuf,
+    original: Option<String>,
+}
+
 /// A cache failure that does not stop the dependency check.
+#[derive(Debug)]
 pub struct CacheWarning {
     pub path: PathBuf,
     pub message: String,
 }
 
+impl CacheFile {
+    fn read(path: &Path) -> Result<Option<(CacheData, String)>> {
+        match fs::metadata(path) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_file(),
+                "Could not read cache: expected a regular file"
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("Could not read cache"),
+        }
+        let original = fs::read_to_string(path).context("Could not read cache")?;
+        let data: CacheData = serde_json::from_str(&original).context("Could not read cache")?;
+        anyhow::ensure!(
+            data.version == CACHE_VERSION,
+            "Cache version {} is unsupported",
+            data.version
+        );
+        Ok(Some((data, original)))
+    }
+
+    fn write(&self, data: &CacheData) -> Result<()> {
+        let parent = self.path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create cache directory: {}", parent.display()))?;
+
+        let mut writer = BufWriter::new(NamedTempFile::new_in(parent)?);
+        serde_json::to_writer(&mut writer, data)?;
+        let file = writer.into_inner()?;
+        if let Some(original) = &self.original {
+            anyhow::ensure!(
+                fs::symlink_metadata(&self.path)?.is_file(),
+                "Refusing to replace a symlink or other non-regular file"
+            );
+            anyhow::ensure!(
+                fs::read_to_string(&self.path)? == *original,
+                "The cache changed during this check"
+            );
+            file.persist(&self.path)?;
+        } else {
+            file.persist_noclobber(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
 impl ResponseCache {
     pub fn load(path: Option<&Path>) -> Self {
-        let path = path.map(Path::to_path_buf);
-        let mut loaded = None;
-        let mut load_warning = None;
-
-        if let Some(p) = &path {
-            let mut warn = |message: String| {
-                load_warning = Some(CacheWarning {
-                    path: p.clone(),
-                    message,
-                });
-            };
-            match std::fs::read_to_string(p) {
-                Ok(contents) => match serde_json::from_str::<CacheData>(&contents) {
-                    Ok(data) if data.version == CACHE_VERSION => loaded = Some((data, contents)),
-                    Ok(data) => warn(format!(
-                        "Cache version {} is unsupported. Checking without cached responses",
-                        data.version
-                    )),
-                    Err(e) => warn(format!(
-                        "Could not read cache: {e}. Checking without cached responses"
-                    )),
-                },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => warn(format!(
-                    "Could not read cache: {error}. Checking without cached responses"
-                )),
-            }
-        }
-
-        let (data, original) = loaded.unzip();
-        Self {
-            // Only write to a missing file or a cache we successfully read.
-            path: path.filter(|_| load_warning.is_none()),
-            original,
-            data: data.unwrap_or_else(|| CacheData {
+        let mut cache = Self {
+            file: None,
+            data: CacheData {
                 version: CACHE_VERSION,
                 ..Default::default()
-            }),
+            },
             dirty: false,
-            load_warning,
-        }
+            load_warning: None,
+        };
+        let Some(path) = path else { return cache };
+        let original = match CacheFile::read(path) {
+            Ok(None) => None,
+            Ok(Some((data, original))) => {
+                cache.data = data;
+                Some(original)
+            }
+            Err(error) => {
+                cache.load_warning = Some(CacheWarning {
+                    path: path.to_owned(),
+                    message: format!("{error:#}. Checking without cached responses"),
+                });
+                return cache;
+            }
+        };
+        cache.file = Some(CacheFile {
+            path: path.to_owned(),
+            original,
+        });
+        cache
     }
 
     pub fn take_load_warning(&mut self) -> Option<CacheWarning> {
         self.load_warning.take()
     }
 
-    pub fn save_warning(&self, error: anyhow::Error) -> CacheWarning {
-        CacheWarning {
-            path: self
-                .path
-                .clone()
-                .expect("cache save failures require a configured path"),
+    pub fn save(&self) -> Result<(), CacheWarning> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if !self.dirty {
+            return Ok(());
+        }
+        file.write(&self.data).map_err(|error| CacheWarning {
+            path: file.path.clone(),
             message: format!(
                 "Could not save cache: {error}. This does not change the dependency check result"
             ),
-        }
+        })
     }
 
     pub fn get_publish_date(&self, name: &str, version: &str) -> Option<DateTime<Utc>> {
@@ -131,46 +177,19 @@ impl ResponseCache {
         self.dirty = true;
     }
 
-    pub fn get_index_records(&self, name: &str, max_age: Duration) -> Option<&[IndexRecord]> {
+    pub fn get_index_records(&self, name: &str, max_age: Duration) -> Option<&IndexRecordsEntry> {
         let entry = self.data.index_records.get(name)?;
-        (Utc::now() - entry.fetched_at <= max_age).then_some(entry.records.as_slice())
+        (entry.fetched_this_run || Utc::now() - entry.fetched_at <= max_age).then_some(entry)
     }
 
     pub fn set_index_records(&mut self, name: &str, records: Vec<IndexRecord>) {
         let entry = IndexRecordsEntry {
             fetched_at: Utc::now(),
             records,
+            fetched_this_run: true,
         };
         self.data.index_records.insert(name.to_string(), entry);
         self.dirty = true;
-    }
-
-    pub fn save(&self) -> Result<()> {
-        if !self.dirty {
-            return Ok(());
-        }
-
-        let Some(ref path) = self.path else {
-            return Ok(());
-        };
-
-        let parent = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create cache directory: {}", parent.display()))?;
-
-        let mut file = NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec(&self.data)?)?;
-        if let Some(original) = &self.original {
-            anyhow::ensure!(
-                std::fs::read_to_string(path)? == *original,
-                "The cache changed during this check"
-            );
-            file.persist(path)?;
-        } else {
-            file.persist_noclobber(path)?;
-        }
-
-        Ok(())
     }
 }
 
@@ -198,7 +217,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("cache.json");
         let sibling = dir.path().join("cache.tmp");
-        std::fs::write(&sibling, "other work").unwrap();
+        fs::write(&sibling, "other work").unwrap();
 
         let mut cache = ResponseCache::load(Some(&path));
         cache.set_publish_date("serde", "1.0.0", sample_date());
@@ -217,8 +236,8 @@ mod tests {
             updated.get_publish_date("serde", "1.0.1"),
             Some(sample_date())
         );
-        assert_eq!(std::fs::read_to_string(sibling).unwrap(), "other work");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_to_string(sibling).unwrap(), "other work");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -246,13 +265,17 @@ mod tests {
 
     #[test]
     fn empty_index_record_cache_entry_expires() {
-        let mut cache = ResponseCache::load(None);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = ResponseCache::load(Some(&path));
         cache.set_index_records("does-not-exist", vec![]);
+        cache.save().unwrap();
+        let cache = ResponseCache::load(Some(&path));
 
         assert!(
             cache
                 .get_index_records("does-not-exist", Duration::hours(1))
-                .is_some_and(|records| records.is_empty())
+                .is_some_and(|entry| entry.records.is_empty())
         );
         assert!(
             cache
@@ -279,7 +302,7 @@ mod tests {
         for (filename, contents, expected) in cases {
             let dir = tempdir().unwrap();
             let path = dir.path().join(filename);
-            std::fs::write(&path, contents).unwrap();
+            fs::write(&path, contents).unwrap();
 
             let mut cache = ResponseCache::load(Some(&path));
             assert_eq!(cache.get_publish_date("serde", "1.0.0"), None);
@@ -295,7 +318,7 @@ mod tests {
             );
             cache.set_publish_date("serde", "1.0.0", sample_date());
             cache.save().unwrap();
-            assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+            assert_eq!(fs::read_to_string(path).unwrap(), contents);
         }
     }
 
@@ -311,32 +334,43 @@ mod tests {
     }
 
     #[test]
-    fn first_save_preserves_a_file_created_during_the_run() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("responses.json");
-        let mut cache = ResponseCache::load(Some(&path));
-        cache.set_publish_date("serde", "1.0.0", sample_date());
-        std::fs::write(&path, "other work").unwrap();
+    fn saving_preserves_a_file_created_or_replaced_during_the_run() {
+        for existing in [false, true] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("cache.json");
+            if existing {
+                fs::write(
+                    &path,
+                    r#"{"version":1,"publish_dates":{},"all_versions":{}}"#,
+                )
+                .unwrap();
+            }
+            let mut cache = ResponseCache::load(Some(&path));
+            cache.set_publish_date("serde", "1.0.0", sample_date());
+            fs::write(&path, "other work").unwrap();
 
-        assert!(cache.save().is_err());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "other work");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert!(cache.save().is_err());
+            assert_eq!(fs::read_to_string(path).unwrap(), "other work");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn saving_a_loaded_cache_preserves_a_replacement_file() {
+    fn saving_never_replaces_a_cache_symlink() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("cache.json");
-        let mut first = ResponseCache::load(Some(&path));
-        first.set_publish_date("serde", "1.0.0", sample_date());
-        first.save().unwrap();
+        let link = dir.path().join("link.json");
+        let original = r#"{"version":1,"publish_dates":{},"all_versions":{}}"#;
+        fs::write(&path, original).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let mut cache = ResponseCache::load(Some(&link));
+        cache.set_publish_date("serde", "1.0.0", sample_date());
 
-        let mut cache = ResponseCache::load(Some(&path));
-        cache.set_publish_date("serde", "1.0.1", sample_date());
-        std::fs::write(&path, "other work").unwrap();
-
-        assert!(cache.save().is_err());
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "other work");
+        let result = cache.save();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert_eq!(result.unwrap_err().path, link);
     }
 
     #[test]
@@ -363,7 +397,7 @@ mod tests {
         let path = dir.path().join("cache.json");
 
         // A cache file as written by a release before index_records existed.
-        std::fs::write(
+        fs::write(
             &path,
             r#"{"version":1,"publish_dates":{"serde/1.0.0":"2020-01-01T00:00:00Z"},"all_versions":{}}"#,
         )
