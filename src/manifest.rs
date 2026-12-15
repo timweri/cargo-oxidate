@@ -34,48 +34,114 @@ pub struct DirectRequirement {
     pub source: RequirementSource,
 }
 
-/// Collects registry requirements from the root, members, and one-level path
-/// dependencies. Members and in-tree, non-excluded path dependencies include
-/// dev dependencies. Missing or invalid manifests produce warnings and are
-/// excluded.
-pub fn load_direct_requirements(lockfile_dir: &Path) -> (Vec<DirectRequirement>, Vec<String>) {
-    let mut warnings = Vec::new();
-    let root_path = lockfile_dir.join("Cargo.toml");
+/// The project beside the resolved lockfile. A bare lockfile can still be
+/// checked, but its update command must name the missing manifest explicitly.
+pub struct Project<'a> {
+    pub dir: &'a Path,
+    pub requirements: Vec<DirectRequirement>,
+    pub update_manifest: Option<String>,
+}
 
-    if !root_path.is_file() {
-        warnings.push(format!(
-            "No Cargo.toml found beside the lockfile at {}; direct dependency requirements were not checked",
-            lockfile_dir.display()
-        ));
-        return (vec![], warnings);
+pub fn load_project<'a>(
+    lockfile: &'a Path,
+    working_dir: &'a Path,
+    warnings: &mut Vec<String>,
+) -> Result<Project<'a>, String> {
+    if !lockfile.ends_with("Cargo.lock") {
+        return Err("Check the project's active Cargo.lock to get an update command.".into());
     }
 
+    let dir = lockfile.parent().unwrap_or(working_dir);
+    let path = dir.join("Cargo.toml");
+    let has_manifest = path.is_file();
+    let update_manifest = if dir == working_dir && has_manifest {
+        None
+    } else {
+        let relative = path.strip_prefix(working_dir).unwrap_or(&path);
+        let printable = relative
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("The manifest path cannot be represented safely in an update command.")?;
+        Some(printable.replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+
+    let requirements = if has_manifest {
+        match load_manifest(&path) {
+            Ok(root) if uses_parent_workspace(dir, &root) => {
+                return Err(
+                    "Check Cargo.lock at the workspace root instead of the member's copy.".into(),
+                );
+            }
+            Ok(root) => load_direct_requirements(dir, path, root, warnings),
+            Err(warning) => {
+                warnings.push(warning);
+                Vec::new()
+            }
+        }
+    } else {
+        warnings.push(format!(
+            "No Cargo.toml found beside the lockfile at {}. Restore the matching Cargo.toml before applying updates.",
+            dir.display()
+        ));
+        Vec::new()
+    };
+
+    Ok(Project {
+        dir,
+        requirements,
+        update_manifest,
+    })
+}
+
+// Even an explicit --manifest-path selects the workspace lockfile for a member.
+fn uses_parent_workspace(dir: &Path, manifest: &Manifest) -> bool {
+    if manifest.workspace.is_some() {
+        return false;
+    }
+    if manifest
+        .package
+        .as_ref()
+        .is_some_and(|p| p.workspace.is_some())
+    {
+        return true;
+    }
+    for parent in dir.ancestors().skip(1) {
+        let path = parent.join("Cargo.toml");
+        if path.is_file()
+            && let Ok(root) = load_manifest(&path)
+            && let Some(workspace) = root.workspace
+        {
+            return !is_excluded(parent, dir, &workspace);
+        }
+    }
+    false
+}
+
+/// Collect registry requirements from the root, members and one level of
+/// path dependencies. Only members contribute dev dependencies.
+fn load_direct_requirements(
+    lockfile_dir: &Path,
+    root_path: PathBuf,
+    mut root: Manifest,
+    warnings: &mut Vec<String>,
+) -> Vec<DirectRequirement> {
     let canonical_root_dir = canonical_or(lockfile_dir);
     let mut seen = HashSet::from([canonical_root_dir.clone()]);
-
-    // `bool` marks whether the manifest is a workspace member (root or a
-    // `workspace.members` entry) as opposed to a followed path dependency.
-    let mut manifests: Vec<(PathBuf, Manifest, bool)> = Vec::new();
-    let mut workspace: Option<cargo_toml::Workspace> = None;
-    match load_manifest(&root_path) {
-        Ok(root) => {
-            if let Some(ws) = &root.workspace {
-                workspace = Some(ws.clone());
-                for member_dir in expand_members(lockfile_dir, ws) {
-                    if !seen.insert(canonical_or(&member_dir)) {
-                        continue;
-                    }
-                    let member_path = member_dir.join("Cargo.toml");
-                    match load_manifest(&member_path) {
-                        Ok(m) => manifests.push((member_path, m, true)),
-                        Err(e) => warnings.push(e),
-                    }
-                }
+    let workspace = root.workspace.take();
+    let mut manifests = Vec::new();
+    if let Some(ws) = &workspace {
+        for member_dir in expand_members(lockfile_dir, ws) {
+            if !seen.insert(canonical_or(&member_dir)) {
+                continue;
             }
-            manifests.push((root_path, root, true));
+            let member_path = member_dir.join("Cargo.toml");
+            match load_manifest(&member_path) {
+                Ok(m) => manifests.push((member_path, m, true)),
+                Err(e) => warnings.push(e),
+            }
         }
-        Err(e) => warnings.push(e),
     }
+    manifests.push((root_path, root, true));
 
     // Follow one level; only in-tree, non-excluded dependencies are members.
     let mut followed = Vec::new();
@@ -101,10 +167,10 @@ pub fn load_direct_requirements(lockfile_dir: &Path) -> (Vec<DirectRequirement>,
 
     let mut requirements = Vec::new();
     for (path, manifest, is_member) in &manifests {
-        collect_requirements(path, manifest, *is_member, &mut requirements, &mut warnings);
+        collect_requirements(path, manifest, *is_member, &mut requirements, warnings);
     }
 
-    (requirements, warnings)
+    requirements
 }
 
 fn canonical_or(path: &Path) -> PathBuf {
@@ -264,7 +330,14 @@ mod tests {
         for (rel, contents) in files {
             write(dir.path(), rel, contents);
         }
-        load_direct_requirements(dir.path())
+        load_from(dir.path())
+    }
+
+    fn load_from(dir: &Path) -> (Vec<DirectRequirement>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let lockfile = dir.join("Cargo.lock");
+        let project = load_project(&lockfile, dir, &mut warnings).unwrap();
+        (project.requirements, warnings)
     }
 
     /// Like `load`, but asserts that no warnings were produced.
@@ -515,7 +588,7 @@ by_sparse_index = { package = "libc", version = "0.2", registry-index = "sparse+
             &package("a", r#"serde = "1.0""#),
         );
 
-        let (reqs, warnings) = load_direct_requirements(&root);
+        let (reqs, warnings) = load_from(&root);
 
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(crate_names(&reqs), ["serde"]);
@@ -678,7 +751,7 @@ foo = "=1.9.0"
 "#,
         );
 
-        let (reqs, warnings) = load_direct_requirements(&dir.path().join("ws"));
+        let (reqs, warnings) = load_from(&dir.path().join("ws"));
 
         assert!(warnings.is_empty());
         assert!(reqs.is_empty());
@@ -711,6 +784,35 @@ serde = "1.0"
         ]);
 
         assert_eq!(crate_names(&reqs), ["serde"]);
+    }
+
+    #[test]
+    fn explicit_workspace_outside_the_ancestor_directories_owns_the_lockfile() {
+        let dir = tempdir().unwrap();
+        write(
+            dir.path(),
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"../app\"]",
+        );
+        write(
+            dir.path(),
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\nworkspace = \"../ws\"",
+        );
+        let lockfile = dir.path().join("app/Cargo.lock");
+        let result = load_project(&lockfile, dir.path(), &mut Vec::new());
+        assert!(matches!(result, Err(reason) if reason.contains("workspace")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_non_utf8_manifest_argument() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let lockfile = Path::new(OsStr::from_bytes(b"/work/\xff/Cargo.lock"));
+        let result = load_project(lockfile, Path::new("/work"), &mut Vec::new());
+        assert!(matches!(result, Err(reason) if reason.contains("path")));
     }
 
     #[test]

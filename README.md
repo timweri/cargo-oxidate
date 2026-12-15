@@ -43,6 +43,11 @@ At least one of `--min-age-days` or `--max-age-days` must be specified.
 each package that is too new. It checks dependency requirements it can verify from `Cargo.lock`
 and workspace manifests. Suggested versions also satisfy `--max-age-days` when it is set.
 
+Check the workspace root's `Cargo.lock` and run suggestions from the directory where you ran
+the check. For nested projects, commands include `--manifest-path` with POSIX shell quoting
+when needed. Snapshots and stale copies in workspace members get age checks only.
+For a standalone lockfile, restore its matching `Cargo.toml` beside it before applying updates.
+
 Registry requirements come from the crates.io index. An optional registry declaration that cannot
 be confirmed active is shown as unverified. Target-specific registry declarations are enforced.
 For local and workspace manifests, the tool does not determine feature or target activation, so it
@@ -72,6 +77,9 @@ Repeat runs can reuse crates.io API responses by passing `--cache-path`:
 cargo oxidate --cache-path .cache/oxidate.json --min-age-days 14
 ```
 
+Use a regular file for the cache. The check leaves unreadable and unsupported files
+untouched. Before saving, it checks for changed contents and refuses to replace symlinks.
+
 Per-version publish dates are cached indefinitely (they're immutable on crates.io). Per-crate version listings expire after `--cache-max-age-hours` (default 24h) so newly published versions are picked up.
 
 To respect the crates.io API rate limit, requests are spaced one second apart, so a cold-cache run takes about one second per crate.
@@ -81,7 +89,7 @@ To respect the crates.io API rate limit, requests are spaced one second apart, s
 This tool is also available as a GitHub Action. See [examples/usage.yml](examples/usage.yml) or use it in your workflow:
 
 ```yaml
-- uses: timweri/cargo-oxidate@v0.3.0
+- uses: timweri/cargo-oxidate@v0.3.1
   with:
     min-age-days: 14
     max-age-days: 730

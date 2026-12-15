@@ -77,9 +77,8 @@ fn gather(
         &name_version_index,
         requirements,
         Path::new("/work"),
-        "foo",
-        locked_version,
-        Some(CRATES_IO_SOURCE),
+        ("foo", locked_version, Some(CRATES_IO_SOURCE)),
+        &v(locked_version),
     )
 }
 
@@ -89,6 +88,31 @@ fn reqs(gathered: &GatheredConstraints) -> Vec<String> {
         .iter()
         .map(|c| c.req.to_string())
         .collect()
+}
+
+fn outcome(package: &str, locked_version: &str, kind: OutcomeKind) -> Outcome {
+    Outcome {
+        package: package.into(),
+        package_spec: package.into(),
+        locked_version: locked_version.into(),
+        kind,
+    }
+}
+
+/// The registry cases below share a single candidate and a ^1.5 requirement.
+fn blocked_1_4_by(name: &str, version: &str, spec: &str, also_suggested: bool) -> OutcomeKind {
+    OutcomeKind::Blocked {
+        newest_compliant: "1.4.0".into(),
+        blocker: Blocker {
+            name: name.into(),
+            kind: BlockerKind::Package {
+                version: version.into(),
+                package_spec: spec.into(),
+            },
+            requirement: "^1.5".into(),
+            also_suggested,
+        },
+    }
 }
 
 #[test]
@@ -101,17 +125,11 @@ fn ignores_violations_that_are_not_too_new() {
             age_days: 1000,
         }),
     };
-    let mut no_progress = |_| {};
-    let outcomes = generate_suggestions(
-        &mut fast_client(FakeTransport::default(), None),
+    let outcomes = suggestions(
+        FakeTransport::default(),
         std::slice::from_ref(&too_old),
         &[],
-        &[],
-        Path::new("/work"),
-        MIN_AGE_30,
-        false,
-        now(),
-        &mut no_progress,
+        vec![],
     );
     assert!(outcomes.is_empty());
 
@@ -120,8 +138,11 @@ fn ignores_violations_that_are_not_too_new() {
     transport.versions("serde", &[("1.0.0", 50)]);
     let violations = [too_new("serde", "1.0.0"), too_old];
     let packages = [pkg("serde", "1.0.0", &[])];
-    let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
-    assert_eq!(summaries(&outcomes), ["serde: no compliant version"]);
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
+    assert_eq!(
+        outcomes,
+        [outcome("serde", "1.0.0", OutcomeKind::NoEligibleDowngrade)]
+    );
 }
 
 #[test]
@@ -146,24 +167,38 @@ fn a_bad_violation_does_not_abort_the_others() {
         &mut fast_client(transport, None),
         &violations,
         &packages,
-        &[],
-        Path::new("/work"),
-        MIN_AGE_30,
-        false,
-        now(),
+        Ok(&project(vec![])),
+        SuggestionOptions {
+            policy: &age_policy(None),
+            allow_prerelease: false,
+            now: now(),
+        },
         &mut |p: SuggestionProgress| {
             progress.push(format!("{}/{} {}", p.current, p.total, p.package))
         },
     );
-    let outcomes = summaries(&outcomes);
 
     assert_eq!(progress, ["1/3 serde", "2/3 down", "3/3 syn"]);
     assert_eq!(
-        outcomes[0],
-        "serde: unavailable (Locked version is not valid SemVer)"
+        outcomes,
+        [
+            outcome(
+                "serde",
+                "not-a-version",
+                OutcomeKind::Unavailable {
+                    reason: "Locked version is not valid SemVer".into(),
+                }
+            ),
+            outcome(
+                "down",
+                "1.0.0",
+                OutcomeKind::Unavailable {
+                    reason: "Network error fetching versions for down: connection timed out".into(),
+                }
+            ),
+            outcome("syn", "1.1.0", suggested("1.0.0", 50, &[])),
+        ]
     );
-    assert!(outcomes[1].starts_with("down: unavailable"), "{outcomes:?}");
-    assert_eq!(outcomes[2], "syn: suggest 1.0.0 (50d)");
 }
 
 #[test]
@@ -174,62 +209,62 @@ fn registry_dependent_declarations_decide_the_outcome() {
         (
             "plain requirement above the downgrade blocks it",
             r#"[{"name":"serde","req":"^1.5"}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "dev declaration is ignored",
             r#"[{"name":"serde","req":"^1.5","kind":"dev"}]"#,
-            "serde: suggest 1.4.0 (50d) unverified: app",
+            suggested("1.4.0", 50, &["app"]),
         ),
         (
             "renamed dependency is matched by its real name",
             r#"[{"name":"my_serde","package":"serde","req":"^1.5"}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "alternate-registry declaration is not enforced",
             r#"[{"name":"serde","req":"^1"},{"name":"serde_alt","package":"serde","req":"^1.5","registry":"alt"}]"#,
-            "serde: suggest 1.4.0 (50d)",
+            suggested("1.4.0", 50, &[]),
         ),
         (
             "optional declaration beside a mandatory one is unverified",
             r#"[{"name":"serde","req":"^1"},{"name":"serde_new","package":"serde","req":"^1.5","optional":true}]"#,
-            "serde: suggest 1.4.0 (50d) unverified: app",
+            suggested("1.4.0", 50, &["app"]),
         ),
         (
             "unique optional declaration still blocks",
             r#"[{"name":"serde_new","package":"serde","req":"^1.5","optional":true}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "mandatory requirement still blocks beside an optional one",
             r#"[{"name":"serde","req":"^1.5"},{"name":"serde_new","package":"serde","req":"^1","optional":true}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "requirement declared optional and mandatory counts as mandatory",
             r#"[{"name":"serde_new","package":"serde","req":"^1.5","optional":true},{"name":"serde","req":"^1.5"},{"name":"serde_any","package":"serde","req":"^1"}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "unparsable requirement beside an enforced one is unverified",
             r#"[{"name":"serde","req":"^1"},{"name":"serde_bad","package":"serde","req":"not a requirement"}]"#,
-            "serde: suggest 1.4.0 (50d) unverified: app",
+            suggested("1.4.0", 50, &["app"]),
         ),
         (
             "build declaration is enforced",
             r#"[{"name":"serde","req":"^1"},{"name":"serde","req":"^1.5","kind":"build"}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "target-specific declaration is enforced",
             r#"[{"name":"serde","req":"^1"},{"name":"serde","req":"^1.5","target":"cfg(unix)"}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
         (
             "identical requirement across targets still blocks",
             r#"[{"name":"serde","req":"^1.5","target":"cfg(unix)"},{"name":"serde","req":"^1.5","target":"cfg(windows)"}]"#,
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5",
+            blocked_1_4_by("app", "1.0.0", "app", false),
         ),
     ];
     for (case, deps, expected) in cases {
@@ -241,8 +276,8 @@ fn registry_dependent_declarations_decide_the_outcome() {
             pkg("app", "1.0.0", &[("serde", "1.5.0")]),
         ];
         let violations = [too_new("serde", "1.5.0")];
-        let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
-        assert_eq!(summary(&outcomes[0]), expected, "{case}");
+        let outcomes = suggestions(transport, &violations, &packages, vec![]);
+        assert_eq!(outcomes, [outcome("serde", "1.5.0", expected)], "{case}");
     }
 }
 
@@ -269,11 +304,14 @@ fn a_same_name_version_package_from_another_source_does_not_leak_dependents() {
         consumer.dependencies[0].source = twin_source.map(str::to_string);
         let packages = [pkg("serde", "1.5.0", &[]), twin, consumer];
         let violations = [too_new("serde", "1.5.0")];
-        let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
+        let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
         assert_eq!(
-            summary(&outcomes[0]),
-            format!("serde: suggest 1.4.0 (50d) spec={CRATES_IO_SOURCE}#serde"),
+            outcomes,
+            [Outcome {
+                package_spec: format!("{CRATES_IO_SOURCE}#serde"),
+                ..outcome("serde", "1.5.0", suggested("1.4.0", 50, &[]))
+            }],
             "twin source {twin_source:?}"
         );
     }
@@ -291,25 +329,32 @@ fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_
         ..local_requirement("app", "0.1.0", "anyhow", req)
     };
     let crates_io = |req| local_requirement("app", "0.1.0", "anyhow", req);
-    let spec = format!("spec={CRATES_IO_SOURCE}#anyhow");
     let cases = [
         (
             "issue reproduction: app uses only the corporate copy",
             vec![ALT_REGISTRY_SOURCE],
             vec![corp("=1.0.102")],
-            format!("anyhow: suggest 1.0.100 (50d) {spec}"),
+            suggested("1.0.100", 50, &[]),
         ),
         (
             "app uses both copies, the corporate one pinned",
             vec![CRATES_IO_SOURCE, ALT_REGISTRY_SOURCE],
             vec![crates_io("^1.0"), corp("=1.0.102")],
-            format!("anyhow: suggest 1.0.100 (50d) {spec}"),
+            suggested("1.0.100", 50, &[]),
         ),
         (
             "control: the crates.io declaration is the pinned one",
             vec![CRATES_IO_SOURCE, ALT_REGISTRY_SOURCE],
             vec![crates_io("=1.0.102"), corp("^1.0")],
-            format!("anyhow: blocked at 1.0.100 by Cargo.toml =1.0.102 {spec}"),
+            OutcomeKind::Blocked {
+                newest_compliant: "1.0.100".into(),
+                blocker: Blocker {
+                    name: "Cargo.toml".into(),
+                    kind: BlockerKind::Manifest,
+                    requirement: "=1.0.102".into(),
+                    also_suggested: false,
+                },
+            },
         ),
     ];
     for (case, app_edge_sources, requirements, expected) in cases {
@@ -335,14 +380,15 @@ fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_
             app,
         ];
         let violations = [too_new("anyhow", "1.0.102")];
-        let outcomes = suggestions(
-            transport,
-            &violations,
-            &packages,
-            &requirements,
-            Path::new("/work"),
+        let outcomes = suggestions(transport, &violations, &packages, requirements);
+        assert_eq!(
+            outcomes,
+            [Outcome {
+                package_spec: format!("{CRATES_IO_SOURCE}#anyhow"),
+                ..outcome("anyhow", "1.0.102", expected)
+            }],
+            "{case}"
         );
-        assert_eq!(summaries(&outcomes), [expected], "{case}");
     }
 }
 
@@ -362,28 +408,24 @@ fn a_blocker_duplicated_at_the_same_name_version_is_source_qualified() {
         external_pkg("app", "1.0.0", GIT_SOURCE, &[]),
     ];
     let violations = [too_new("serde", "1.5.0")];
-    let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
     assert_eq!(
-        summaries(&outcomes),
-        [format!(
-            "serde: blocked at 1.4.0 by app@1.0.0 ^1.5 blocker_spec={CRATES_IO_SOURCE}#app"
+        outcomes,
+        [outcome(
+            "serde",
+            "1.5.0",
+            blocked_1_4_by("app", "1.0.0", &format!("{CRATES_IO_SOURCE}#app"), false)
         )]
     );
 }
 
 #[test]
 fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
-    let blocked = |transport, packages: &[Package], requirements: &[DirectRequirement]| {
+    let blocked = |transport, packages: &[Package], requirements| {
         let violations = [too_new("serde", "1.5.0")];
-        let outcomes = suggestions(
-            transport,
-            &violations,
-            packages,
-            requirements,
-            Path::new("/work"),
-        );
-        let Some(Outcome::Blocked { blocker, .. }) = outcomes.into_iter().next() else {
+        let outcomes = suggestions(transport, &violations, packages, requirements);
+        let OutcomeKind::Blocked { blocker, .. } = outcomes.into_iter().next().unwrap().kind else {
             panic!("expected a blocked outcome");
         };
         blocker
@@ -399,7 +441,7 @@ fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
         pkg("serde", "1.5.0", &[]),
         pkg("app", "1.0.0", &[("serde", "1.5.0")]),
     ];
-    let blocker = blocked(transport, &packages, &[]);
+    let blocker = blocked(transport, &packages, vec![]);
     assert_eq!(blocker.name, "app");
     assert!(matches!(
         &blocker.kind,
@@ -412,8 +454,8 @@ fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
         pkg("serde", "1.5.0", &[]),
         non_registry_pkg("app", "0.1.0", &[("serde", "1.5.0")]),
     ];
-    let requirements = [local_requirement("app", "0.1.0", "serde", "^1.5")];
-    let blocker = blocked(transport, &packages, &requirements);
+    let requirements = vec![local_requirement("app", "0.1.0", "serde", "^1.5")];
+    let blocker = blocked(transport, &packages, requirements);
     assert_eq!(blocker.name, "Cargo.toml");
     assert!(matches!(blocker.kind, BlockerKind::Manifest));
 }
@@ -436,58 +478,76 @@ fn also_suggested_stays_keyed_by_name_and_version_when_the_blocker_is_duplicated
         external_pkg("app", "1.1.0", GIT_SOURCE, &[]),
     ];
     let violations = [too_new("serde", "1.5.0"), too_new("app", "1.1.0")];
-    let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
     assert_eq!(
-        summaries(&outcomes),
+        outcomes,
         [
-            format!(
-                "serde: blocked at 1.4.0 by app@1.1.0 ^1.5 (also suggested) blocker_spec={CRATES_IO_SOURCE}#app"
+            outcome(
+                "serde",
+                "1.5.0",
+                blocked_1_4_by("app", "1.1.0", &format!("{CRATES_IO_SOURCE}#app"), true)
             ),
-            format!("app: suggest 1.0.0 (50d) spec={CRATES_IO_SOURCE}#app"),
+            Outcome {
+                package_spec: format!("{CRATES_IO_SOURCE}#app"),
+                ..outcome("app", "1.1.0", suggested("1.0.0", 50, &[]))
+            },
         ]
     );
 }
 
 #[test]
-fn unavailable_outcome_for_a_duplicated_package_carries_the_qualified_spec() {
-    // The invalid-SemVer early exit must still report the ambiguous spec.
-    let packages = [
-        pkg("anyhow", "not-semver", &[]),
-        external_pkg("anyhow", "not-semver", ALT_REGISTRY_SOURCE, &[]),
+fn unavailable_outcomes_keep_the_locked_version_and_qualified_spec() {
+    let cases = [
+        ("not-semver", None, "Locked version is not valid SemVer"),
+        (
+            "1.0.102",
+            Some(ScriptedResponse::Error),
+            "Network error fetching versions for anyhow: connection timed out",
+        ),
+        (
+            "1.0.102",
+            Some(ScriptedResponse::Http(404, String::new())),
+            "HTTP 404 fetching versions for anyhow",
+        ),
     ];
-    let violations = [too_new("anyhow", "not-semver")];
-    let outcomes = suggestions(
-        FakeTransport::default(),
-        &violations,
-        &packages,
-        &[],
-        Path::new("/work"),
-    );
-    assert_eq!(
-        summaries(&outcomes),
-        [format!(
-            "anyhow: unavailable (Locked version is not valid SemVer) spec={CRATES_IO_SOURCE}#anyhow"
-        )]
-    );
+    for (version, response, reason) in cases {
+        let transport = FakeTransport::default();
+        if let Some(response) = response {
+            transport.push(&versions_url("anyhow"), response);
+        }
+        let packages = [
+            pkg("anyhow", version, &[]),
+            external_pkg("anyhow", version, ALT_REGISTRY_SOURCE, &[]),
+        ];
+        let violations = [too_new("anyhow", version)];
+        assert_eq!(
+            suggestions(transport, &violations, &packages, vec![]),
+            [Outcome {
+                package: "anyhow".into(),
+                package_spec: format!("{CRATES_IO_SOURCE}#anyhow"),
+                locked_version: version.into(),
+                kind: OutcomeKind::Unavailable {
+                    reason: reason.into()
+                },
+            }]
+        );
+    }
 }
 
 #[test]
-fn unavailable_outcome_for_a_failed_versions_fetch_carries_the_qualified_spec() {
-    // The fetch-error arm must also report the ambiguous spec.
+fn no_eligible_versions_skips_dependent_lookups() {
     let transport = FakeTransport::default();
-    transport.versions_error("anyhow");
+    transport.versions("serde", &[("1.5.0", 1), ("1.4.0", 2)]);
+    // No index response is scripted for app. A request would panic.
     let packages = [
-        pkg("anyhow", "1.0.102", &[]),
-        external_pkg("anyhow", "1.0.102", ALT_REGISTRY_SOURCE, &[]),
+        pkg("serde", "1.5.0", &[]),
+        pkg("app", "1.0.0", &[("serde", "1.5.0")]),
     ];
-    let violations = [too_new("anyhow", "1.0.102")];
-    let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
+    let outcomes = suggestions(transport, &[too_new("serde", "1.5.0")], &packages, vec![]);
     assert_eq!(
-        summaries(&outcomes),
-        [format!(
-            "anyhow: unavailable (Network error fetching versions for anyhow: connection timed out) spec={CRATES_IO_SOURCE}#anyhow"
-        )]
+        outcomes,
+        [outcome("serde", "1.5.0", OutcomeKind::NoEligibleDowngrade)]
     );
 }
 
@@ -648,22 +708,14 @@ fn also_suggested_follows_whether_the_blocker_itself_has_a_suggestion() {
     // "y" blocks "target" and is itself too new; whether y's own walk
     // finds a downgrade decides whether the block may claim a fix for y.
     let cases = [
-        (
-            &[("1.5.0", 5)][..],
-            [
-                "target: blocked at 1.4.0 by y@1.5.0 ^1.5",
-                "y: no compliant version",
-            ],
-        ),
+        (&[("1.5.0", 5)][..], false, OutcomeKind::NoEligibleDowngrade),
         (
             &[("1.5.0", 5), ("1.4.0", 50)],
-            [
-                "target: blocked at 1.4.0 by y@1.5.0 ^1.5 (also suggested)",
-                "y: suggest 1.4.0 (50d)",
-            ],
+            true,
+            suggested("1.4.0", 50, &[]),
         ),
     ];
-    for (y_versions, expected) in cases {
+    for (y_versions, also_suggested, expected) in cases {
         let transport = FakeTransport::default();
         transport.versions("target", &[("1.5.0", 5), ("1.4.0", 50)]);
         transport.versions("y", y_versions);
@@ -676,9 +728,20 @@ fn also_suggested_follows_whether_the_blocker_itself_has_a_suggestion() {
             pkg("target", "1.5.0", &[]),
             pkg("y", "1.5.0", &[("target", "1.5.0")]),
         ];
-        let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
+        let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
-        assert_eq!(summaries(&outcomes), expected, "y versions {y_versions:?}");
+        assert_eq!(
+            outcomes,
+            [
+                outcome(
+                    "target",
+                    "1.5.0",
+                    blocked_1_4_by("y", "1.5.0", "y", also_suggested)
+                ),
+                outcome("y", "1.5.0", expected),
+            ],
+            "y versions {y_versions:?}"
+        );
     }
 }
 
@@ -704,14 +767,18 @@ fn also_suggested_is_false_when_only_another_version_of_the_blocker_is_suggested
         pkg("foo", "1.5.0", &[]),
         pkg("foo", "2.5.0", &[("target", "1.5.0")]),
     ];
-    let outcomes = suggestions(transport, &violations, &packages, &[], Path::new("/work"));
+    let outcomes = suggestions(transport, &violations, &packages, vec![]);
 
     assert_eq!(
-        summaries(&outcomes),
+        outcomes,
         [
-            "target: blocked at 1.4.0 by foo@2.5.0 ^1.5",
-            "foo: suggest 1.4.0 (50d)",
-            "foo: no compliant version"
+            outcome(
+                "target",
+                "1.5.0",
+                blocked_1_4_by("foo", "2.5.0", "foo", false)
+            ),
+            outcome("foo", "1.5.0", suggested("1.4.0", 50, &[])),
+            outcome("foo", "2.5.0", OutcomeKind::NoEligibleDowngrade)
         ]
     );
 }
@@ -748,9 +815,8 @@ fn stale_cached_index_records_missing_dependent_version_are_refetched() {
         &name_version_index,
         &[],
         Path::new("/work"),
-        "foo",
-        "1.5.0",
-        Some(CRATES_IO_SOURCE),
+        ("foo", "1.5.0", Some(CRATES_IO_SOURCE)),
+        &v("1.5.0"),
     );
 
     assert!(gathered.unverified_dependents.is_empty());
@@ -868,20 +934,20 @@ fn in_both_modes(reqs: &[&str], lock: Lock, check: impl Fn(GatheredConstraints, 
 }
 
 /// Walks the single candidate foo 1.7.0 against the gathered constraints.
-fn walk_1_7(gathered: GatheredConstraints) -> WalkResult {
-    walk(vec![(v("1.7.0"), 80)], gathered.constraints)
+fn walk_1_7(gathered: GatheredConstraints) -> OutcomeKind {
+    walk(&[(v("1.7.0"), 80)], || gathered)
 }
 
-fn assert_suggests_1_7(result: WalkResult, registry: bool) {
+fn assert_suggests_1_7(result: OutcomeKind, registry: bool) {
     assert!(
-        matches!(result, WalkResult::Suggest(version, 80) if version == v("1.7.0")),
+        matches!(result, OutcomeKind::Suggested { suggested_version, suggested_age_days: 80, .. } if suggested_version == "1.7.0"),
         "registry={registry}"
     );
 }
 
 /// Asserts 1.7.0 is blocked and returns the blocking constraint.
-fn blocker_of(result: WalkResult, registry: bool) -> Constraint {
-    let WalkResult::Blocked { blocker, .. } = result else {
+fn blocker_of(result: OutcomeKind, registry: bool) -> Blocker {
+    let OutcomeKind::Blocked { blocker, .. } = result else {
         panic!("1.7.0 was not blocked, registry={registry}");
     };
     blocker
@@ -958,7 +1024,7 @@ fn another_dependents_requirement_still_blocks_when_app_is_unverified() {
             );
             let blocker = blocker_of(walk_1_7(gathered), registry);
             let expected = if registry { "other" } else { "Cargo.toml" };
-            assert_eq!(blocker.blocker_name, expected);
+            assert_eq!(blocker.name, expected);
         },
     );
 }

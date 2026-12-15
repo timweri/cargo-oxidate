@@ -10,10 +10,15 @@ fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
 }
 
-const MIN_AGE_30: AgeBounds = AgeBounds {
-    min_days: 30,
-    max_days: None,
-};
+fn age_policy(max_days: Option<u64>) -> FreshnessPolicy {
+    FreshnessPolicy::new(&crate::report::Policy::new(
+        Some(30),
+        max_days,
+        false,
+        vec![],
+    ))
+    .unwrap()
+}
 
 trait FakeTransportExt {
     /// Scripts a crate's version list: `(num, days_ago)`, none yanked.
@@ -71,116 +76,40 @@ fn too_new(package: &str, locked_version: &str) -> Violation {
     }
 }
 
-/// Calls production `generate_suggestions` with the fixed 30-day
-/// minimum age, no prerelease admission, and `now()` that almost every
-/// call site in this module shares.
+fn project(requirements: Vec<DirectRequirement>) -> Project<'static> {
+    Project {
+        dir: Path::new("/work"),
+        requirements,
+        update_manifest: None,
+    }
+}
+
 fn suggestions(
     transport: FakeTransport,
     violations: &[Violation],
     packages: &[Package],
-    direct_requirements: &[DirectRequirement],
-    working_dir: &Path,
+    requirements: Vec<DirectRequirement>,
 ) -> Vec<Outcome> {
-    let mut no_progress = |_| {};
     generate_suggestions(
         &mut fast_client(transport, None),
         violations,
         packages,
-        direct_requirements,
-        working_dir,
-        MIN_AGE_30,
-        false,
-        now(),
-        &mut no_progress,
+        Ok(&project(requirements)),
+        SuggestionOptions {
+            policy: &age_policy(None),
+            allow_prerelease: false,
+            now: now(),
+        },
+        &mut |_| {},
     )
 }
 
-/// One-line rendering of an outcome for whole-value assertions. The
-/// package spec is shown only when it differs from the package name.
-fn summary(outcome: &Outcome) -> String {
-    match outcome {
-        Outcome::Suggest {
-            package,
-            package_spec,
-            suggested_version,
-            suggested_age_days,
-            unverified_dependents,
-            ..
-        } => {
-            let mut line = format!(
-                "{package}: suggest {suggested_version} ({suggested_age_days}d){}",
-                spec_suffix(package, package_spec)
-            );
-            if !unverified_dependents.is_empty() {
-                line += &format!(" unverified: {}", unverified_dependents.join(","));
-            }
-            line
-        }
-        Outcome::Blocked {
-            package,
-            package_spec,
-            newest_compliant,
-            blocker,
-            ..
-        } => {
-            let (version, blocker_spec) = match &blocker.kind {
-                BlockerKind::Package {
-                    version,
-                    package_spec,
-                } => (
-                    format!("@{version}"),
-                    // Shown only when it differs from the bare name.
-                    if *package_spec == blocker.name {
-                        String::new()
-                    } else {
-                        format!(" blocker_spec={package_spec}")
-                    },
-                ),
-                BlockerKind::Manifest => (String::new(), String::new()),
-            };
-            let also = if blocker.also_suggested {
-                " (also suggested)"
-            } else {
-                ""
-            };
-            format!(
-                "{package}: blocked at {newest_compliant} by {}{version} {}{also}{blocker_spec}{}",
-                blocker.name,
-                blocker.req,
-                spec_suffix(package, package_spec)
-            )
-        }
-        Outcome::NoCompliantVersion {
-            package,
-            package_spec,
-            ..
-        } => format!(
-            "{package}: no compliant version{}",
-            spec_suffix(package, package_spec)
-        ),
-        Outcome::Unavailable {
-            package,
-            package_spec,
-            reason,
-            ..
-        } => format!(
-            "{package}: unavailable ({reason}){}",
-            spec_suffix(package, package_spec)
-        ),
+fn suggested(version: &str, age_days: i64, unverified: &[&str]) -> OutcomeKind {
+    OutcomeKind::Suggested {
+        suggested_version: version.into(),
+        suggested_age_days: age_days,
+        unverified_dependents: unverified.iter().map(|s| (*s).into()).collect(),
     }
-}
-
-/// ` spec=...` when the spec differs from the package name, else empty.
-fn spec_suffix(package: &str, package_spec: &str) -> String {
-    if package_spec == package {
-        String::new()
-    } else {
-        format!(" spec={package_spec}")
-    }
-}
-
-fn summaries(outcomes: &[Outcome]) -> Vec<String> {
-    outcomes.iter().map(summary).collect()
 }
 
 fn v(s: &str) -> Version {

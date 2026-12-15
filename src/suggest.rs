@@ -1,14 +1,18 @@
 use crate::api::{CrateVersionInfo, CratesIoClient, Transport};
 use crate::lockfile::Package;
-use crate::manifest::{DirectRequirement, RequirementSource};
+use crate::manifest::{DirectRequirement, Project, RequirementSource};
+use crate::policy::{Decision, FreshnessPolicy};
 use crate::report::{Violation, ViolationKind};
 use chrono::{DateTime, Utc};
 use semver::{Version, VersionReq};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// What places a requirement: a locked package or a manifest. The blocker's
 /// own name is carried beside it, so the two kinds cannot be confused.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BlockerKind {
     /// A lockfile package, named by the blocker's `name`.
     Package {
@@ -22,54 +26,48 @@ pub enum BlockerKind {
 }
 
 /// A requirement placed by a lockfile dependent or the user's manifest.
-pub struct Constraint {
-    pub blocker_name: String,
-    pub blocker_kind: BlockerKind,
-    pub req: VersionReq,
+struct Constraint {
+    blocker_name: String,
+    blocker_kind: BlockerKind,
+    req: VersionReq,
 }
 
 /// The package or manifest and requirement blocking a downgrade.
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Blocker {
     pub name: String,
+    #[serde(flatten)]
     pub kind: BlockerKind,
-    pub req: String,
+    pub requirement: String,
     /// Whether this run also suggests downgrading this locked package.
     pub also_suggested: bool,
 }
 
 /// The result of checking one "too new" violation.
-pub enum Outcome {
-    Suggest {
-        package: String,
-        /// Bare name unless a same-name, same-version package makes Cargo's
-        /// abbreviated pkgid ambiguous, then `{source}#{package}`.
-        package_spec: String,
-        locked_version: String,
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    pub package: String,
+    /// Cargo's bare name, qualified by source for ambiguous packages.
+    pub package_spec: String,
+    pub locked_version: String,
+    #[serde(flatten)]
+    pub kind: OutcomeKind,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OutcomeKind {
+    Suggested {
         suggested_version: String,
         suggested_age_days: i64,
-        /// Dependent labels: the bare name when its name and version are
-        /// unique in the lockfile or it has no source, else its spec.
         unverified_dependents: Vec<String>,
     },
     Blocked {
-        package: String,
-        /// Same as [`Outcome::Suggest::package_spec`].
-        package_spec: String,
-        locked_version: String,
         newest_compliant: String,
         blocker: Blocker,
     },
-    NoCompliantVersion {
-        package: String,
-        /// Same as [`Outcome::Suggest::package_spec`].
-        package_spec: String,
-        locked_version: String,
-    },
+    NoEligibleDowngrade,
     Unavailable {
-        package: String,
-        /// Same as [`Outcome::Suggest::package_spec`].
-        package_spec: String,
-        locked_version: String,
         reason: String,
     },
 }
@@ -93,13 +91,6 @@ fn same_compatible_zone(a: &Version, b: &Version) -> bool {
     }
 }
 
-/// Age limits a suggested version must satisfy, mirroring the policy check.
-#[derive(Debug, Clone, Copy)]
-pub struct AgeBounds {
-    pub min_days: u64,
-    pub max_days: Option<u64>,
-}
-
 /// Keeps old-enough, non-yanked compatible versions older than `locked`
 /// and no older than the maximum age, ordered by semver precedence
 /// descending (publish date breaks ties). Excludes prereleases unless
@@ -107,17 +98,19 @@ pub struct AgeBounds {
 fn filter_candidates(
     versions: &[CrateVersionInfo],
     locked: &Version,
-    age_bounds: AgeBounds,
+    policy: &FreshnessPolicy,
     now: DateTime<Utc>,
     allow_prerelease: bool,
 ) -> Vec<(Version, i64)> {
-    let min_age_threshold = now - chrono::Duration::days(age_bounds.min_days as i64);
     let allow_pre = allow_prerelease || !locked.pre.is_empty();
 
     let mut candidates: Vec<(Version, DateTime<Utc>, i64)> = versions
         .iter()
-        .filter(|v| !v.yanked && v.created_at <= min_age_threshold)
+        .filter(|v| !v.yanked)
         .filter_map(|v| {
+            let Decision::Compliant { age_days } = policy.evaluate(Some(v.created_at), now) else {
+                return None;
+            };
             let parsed = Version::parse(&v.num).ok()?;
             if !allow_pre && !parsed.pre.is_empty() {
                 return None;
@@ -134,10 +127,6 @@ fn filter_candidates(
             if parsed.cmp_precedence(locked) != std::cmp::Ordering::Less {
                 return None;
             }
-            let age_days = (now - v.created_at).num_days();
-            if age_bounds.max_days.is_some_and(|max| age_days > max as i64) {
-                return None;
-            }
             Some((parsed, v.created_at, age_days))
         })
         .collect();
@@ -150,27 +139,27 @@ fn filter_candidates(
     candidates.into_iter().map(|(v, _, age)| (v, age)).collect()
 }
 
-enum WalkResult {
-    Suggest(Version, i64),
-    Blocked {
-        newest_compliant: Version,
-        blocker: Constraint,
-    },
-    NoCompliantVersion,
-}
-
-/// Walks `candidates` (already filtered and sorted newest first) looking for
-/// the first one every constraint accepts. When none does, reports the
-/// newest candidate and the constraint responsible for the block.
-fn walk(candidates: Vec<(Version, i64)>, mut constraints: Vec<Constraint>) -> WalkResult {
+/// Check constraints only when an eligible candidate exists. Gathering
+/// them may require a sparse-index request for each dependent.
+fn walk(
+    candidates: &[(Version, i64)],
+    gather: impl FnOnce() -> GatheredConstraints,
+) -> OutcomeKind {
     let Some((newest, _)) = candidates.first() else {
-        return WalkResult::NoCompliantVersion;
+        return OutcomeKind::NoEligibleDowngrade;
     };
-    let newest = newest.clone();
+    let GatheredConstraints {
+        mut constraints,
+        unverified_dependents,
+    } = gather();
 
-    for (version, age_days) in &candidates {
+    for (version, age_days) in candidates {
         if constraints.iter().all(|c| c.req.matches(version)) {
-            return WalkResult::Suggest(version.clone(), *age_days);
+            return OutcomeKind::Suggested {
+                suggested_version: version.to_string(),
+                suggested_age_days: *age_days,
+                unverified_dependents,
+            };
         }
     }
 
@@ -182,12 +171,17 @@ fn walk(candidates: Vec<(Version, i64)>, mut constraints: Vec<Constraint>) -> Wa
     let blocker_idx = constraints
         .iter()
         .position(|c| candidates.iter().all(|(v, _)| !c.req.matches(v)))
-        .or_else(|| constraints.iter().position(|c| !c.req.matches(&newest)))
+        .or_else(|| constraints.iter().position(|c| !c.req.matches(newest)))
         .expect("newest candidate was rejected, so some constraint must reject it");
     let blocker = constraints.swap_remove(blocker_idx);
-    WalkResult::Blocked {
-        newest_compliant: newest,
-        blocker,
+    OutcomeKind::Blocked {
+        newest_compliant: newest.to_string(),
+        blocker: Blocker {
+            name: blocker.blocker_name,
+            kind: blocker.blocker_kind,
+            requirement: blocker.req.to_string(),
+            also_suggested: false,
+        },
     }
 }
 
@@ -197,9 +191,9 @@ struct GatheredConstraints {
     unverified_dependents: Vec<String>,
 }
 
-/// Dependents keyed by full package identity, including source, so equal name
-/// and version from different origins never share constraints.
-type DependentsIndex<'a> = HashMap<(&'a str, &'a str, Option<&'a str>), Vec<&'a Package>>;
+/// Name, locked version and source. Different origins never share constraints.
+type PackageKey<'a> = (&'a str, &'a str, Option<&'a str>);
+type DependentsIndex<'a> = HashMap<PackageKey<'a>, Vec<&'a Package>>;
 
 /// Packages keyed by name and version for source lookup and pkgid ambiguity.
 type NameVersionIndex<'a> = HashMap<(&'a str, &'a str), Vec<&'a Package>>;
@@ -311,26 +305,20 @@ fn attribute_requirements(
 }
 
 /// Gathers requirements from registry dependents and local manifests.
-#[allow(clippy::too_many_arguments)]
 fn gather_constraints<T: Transport>(
     client: &mut CratesIoClient<T>,
     dependents_index: &DependentsIndex,
     name_version_index: &NameVersionIndex,
     direct_requirements: &[DirectRequirement],
     working_dir: &Path,
-    name: &str,
-    locked_version: &str,
-    source: Option<&str>,
+    target: PackageKey,
+    locked: &Version,
 ) -> GatheredConstraints {
+    let (name, _, source) = target;
     let mut constraints = Vec::new();
     let mut unverified_dependents = Vec::new();
-    let locked = Version::parse(locked_version).ok();
 
-    let dependents = dependents_index
-        .get(&(name, locked_version, source))
-        .into_iter()
-        .flatten()
-        .copied();
+    let dependents = dependents_index.get(&target).into_iter().flatten().copied();
 
     for dependent in dependents {
         let unverified = if dependent.is_registry {
@@ -339,7 +327,7 @@ fn gather_constraints<T: Transport>(
                 name_version_index,
                 dependent,
                 name,
-                locked.as_ref(),
+                locked,
                 source,
             );
             let unverified = result.unverified;
@@ -355,7 +343,7 @@ fn gather_constraints<T: Transport>(
                 .filter(|r| r.crate_name == name && r.declaring_package == dependent.name)
                 .filter(|r| r.declaring_version.as_deref() == Some(dependent.version.as_str()))
                 .filter(|r| r.source == RequirementSource::CratesIo)
-                .filter(|r| locked.as_ref().is_some_and(|v| r.req.matches(v)))
+                .filter(|r| r.req.matches(locked))
                 .collect();
 
             let declarations: Vec<NormalizedDeclaration> = matching
@@ -413,19 +401,11 @@ fn registry_dependent_constraints<T: Transport>(
     name_version_index: &NameVersionIndex,
     dependent: &Package,
     name: &str,
-    locked: Option<&Version>,
+    locked: &Version,
     source: Option<&str>,
 ) -> RegistryConstraints {
     // Without a readable index record for the dependent, nothing can be enforced.
-    let record = client
-        .fetch_index_record(&dependent.name, &dependent.version)
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|record| record.vers == dependent.version)
-        });
-    let Some(record) = record else {
+    let Ok(Some(record)) = client.fetch_index_record(&dependent.name, &dependent.version) else {
         return RegistryConstraints {
             constraints: Vec::new(),
             unverified: true,
@@ -440,7 +420,7 @@ fn registry_dependent_constraints<T: Transport>(
             continue;
         }
         match VersionReq::parse(&dep.req) {
-            Ok(req) if locked.is_some_and(|v| req.matches(v)) => {
+            Ok(req) if req.matches(locked) => {
                 let mandatory = dep.optional != Some(true);
                 declarations.push(NormalizedDeclaration { req, mandatory });
             }
@@ -500,17 +480,51 @@ fn package_spec_of(package: &Package, index: &NameVersionIndex) -> String {
     build_package_spec(&package.name, package.source.as_deref(), is_ambiguous)
 }
 
+pub struct SuggestionOptions<'a> {
+    pub policy: &'a FreshnessPolicy,
+    pub allow_prerelease: bool,
+    pub now: DateTime<Utc>,
+}
+
+fn suggest_one<T: Transport>(
+    client: &mut CratesIoClient<T>,
+    target: PackageKey,
+    project: Result<&Project, &str>,
+    dependents: &DependentsIndex,
+    names: &NameVersionIndex,
+    options: &SuggestionOptions,
+) -> Result<OutcomeKind, String> {
+    let project = project?;
+    let (name, version, _) = target;
+    let locked = Version::parse(version).map_err(|_| "Locked version is not valid SemVer")?;
+    let versions = client.fetch_all_versions(name).map_err(|e| e.to_string())?;
+    let candidates = filter_candidates(
+        &versions,
+        &locked,
+        options.policy,
+        options.now,
+        options.allow_prerelease,
+    );
+    Ok(walk(&candidates, || {
+        gather_constraints(
+            client,
+            dependents,
+            names,
+            &project.requirements,
+            project.dir,
+            target,
+            &locked,
+        )
+    }))
+}
+
 /// Generates outcomes for "too new" violations; empty when there are none.
-#[allow(clippy::too_many_arguments)]
 pub fn generate_suggestions<T: Transport>(
     client: &mut CratesIoClient<T>,
     violations: &[Violation],
     all_packages: &[Package],
-    direct_requirements: &[DirectRequirement],
-    working_dir: &Path,
-    age_bounds: AgeBounds,
-    allow_prerelease: bool,
-    now: DateTime<Utc>,
+    project: Result<&Project, &str>,
+    options: SuggestionOptions,
     on_progress: &mut dyn FnMut(SuggestionProgress),
 ) -> Vec<Outcome> {
     let too_new: Vec<&Violation> = violations
@@ -520,7 +534,8 @@ pub fn generate_suggestions<T: Transport>(
 
     let (dependents_index, name_version_index) = build_indexes(all_packages);
 
-    let mut outcomes = Vec::new();
+    let mut outcomes = Vec::with_capacity(too_new.len());
+    let mut suggested = HashSet::new();
     for (i, violation) in too_new.iter().enumerate() {
         on_progress(SuggestionProgress {
             current: i + 1,
@@ -528,8 +543,10 @@ pub fn generate_suggestions<T: Transport>(
             package: violation.package.clone(),
         });
 
+        let name = violation.package.as_str();
+        let version = violation.version.as_str();
         let same_name_version = name_version_index
-            .get(&(violation.package.as_str(), violation.version.as_str()))
+            .get(&(name, version))
             .map(Vec::as_slice)
             .unwrap_or_default();
 
@@ -540,102 +557,34 @@ pub fn generate_suggestions<T: Transport>(
             .find(|p| p.is_registry)
             .and_then(|p| p.source.as_deref());
 
-        let package_spec = build_package_spec(
-            &violation.package,
-            target_source,
-            same_name_version.len() > 1,
-        );
+        let package_spec = build_package_spec(name, target_source, same_name_version.len() > 1);
 
-        let Ok(locked) = Version::parse(&violation.version) else {
-            outcomes.push(Outcome::Unavailable {
-                package: violation.package.clone(),
-                package_spec,
-                locked_version: violation.version.clone(),
-                reason: "Locked version is not valid SemVer".to_string(),
-            });
-            continue;
-        };
-
-        let versions = match client.fetch_all_versions(&violation.package) {
-            Ok(versions) => versions,
-            Err(e) => {
-                outcomes.push(Outcome::Unavailable {
-                    package: violation.package.clone(),
-                    package_spec,
-                    locked_version: violation.version.clone(),
-                    reason: e.to_string(),
-                });
-                continue;
-            }
-        };
-
-        let gathered = gather_constraints(
+        let kind = suggest_one(
             client,
+            (name, version, target_source),
+            project,
             &dependents_index,
             &name_version_index,
-            direct_requirements,
-            working_dir,
-            &violation.package,
-            &violation.version,
-            target_source,
-        );
-        let candidates = filter_candidates(&versions, &locked, age_bounds, now, allow_prerelease);
-
-        let outcome = match walk(candidates, gathered.constraints) {
-            WalkResult::Suggest(version, age_days) => Outcome::Suggest {
-                package: violation.package.clone(),
-                package_spec,
-                locked_version: violation.version.clone(),
-                suggested_version: version.to_string(),
-                suggested_age_days: age_days,
-                unverified_dependents: gathered.unverified_dependents,
-            },
-            WalkResult::Blocked {
-                newest_compliant,
-                blocker,
-            } => Outcome::Blocked {
-                package: violation.package.clone(),
-                package_spec,
-                locked_version: violation.version.clone(),
-                newest_compliant: newest_compliant.to_string(),
-                blocker: Blocker {
-                    // Whether this blocker's own locked version resolved to a
-                    // suggestion is only known once every violation has been
-                    // walked, so this starts false and is patched below.
-                    also_suggested: false,
-                    name: blocker.blocker_name,
-                    kind: blocker.blocker_kind,
-                    req: blocker.req.to_string(),
-                },
-            },
-            WalkResult::NoCompliantVersion => Outcome::NoCompliantVersion {
-                package: violation.package.clone(),
-                package_spec,
-                locked_version: violation.version.clone(),
-            },
-        };
-        outcomes.push(outcome);
+            &options,
+        )
+        .unwrap_or_else(|reason| OutcomeKind::Unavailable { reason });
+        if matches!(kind, OutcomeKind::Suggested { .. }) {
+            suggested.insert((name, version));
+        }
+        outcomes.push(Outcome {
+            package: violation.package.clone(),
+            package_spec,
+            locked_version: violation.version.clone(),
+            kind,
+        });
     }
 
-    // Keyed by locked version as well as name. A suggestion for one locked
-    // version of a package says nothing about another version of it, which
-    // may have no compliant version at all.
-    let suggested: HashSet<(String, String)> = outcomes
-        .iter()
-        .filter_map(|o| match o {
-            Outcome::Suggest {
-                package,
-                locked_version,
-                ..
-            } => Some((package.clone(), locked_version.clone())),
-            _ => None,
-        })
-        .collect();
+    // A blocker may itself have a suggestion later in the list.
     for outcome in &mut outcomes {
-        if let Outcome::Blocked { blocker, .. } = outcome
+        if let OutcomeKind::Blocked { blocker, .. } = &mut outcome.kind
             && let BlockerKind::Package { version, .. } = &blocker.kind
         {
-            blocker.also_suggested = suggested.contains(&(blocker.name.clone(), version.clone()));
+            blocker.also_suggested = suggested.contains(&(blocker.name.as_str(), version.as_str()));
         }
     }
 

@@ -114,6 +114,42 @@ fn excluded_missing_dates_are_not_required_errors() {
 }
 
 #[test]
+fn exclude_missing_keeps_lookup_failures_and_later_violations() {
+    let now = chrono::Utc::now();
+    let transport = FakeTransport::default();
+    for (name, status, body) in [
+        ("missing", 404, String::new()),
+        ("flaky", 503, String::new()),
+        ("young", 200, version_body(now)),
+    ] {
+        transport.push(
+            &version_url(name, "1.0.0"),
+            ScriptedResponse::Http(status, body),
+        );
+    }
+    let policy =
+        policy::FreshnessPolicy::new(&report::Policy::new(Some(30), None, true, vec![])).unwrap();
+    let report = check_packages(
+        &mut api::CratesIoClient::with_transport(transport, None, 24, instant_policy(1)),
+        &policy,
+        &["missing", "flaky", "young"].map(|name| package(name, "1.0.0", true)),
+        PathBuf::from("Cargo.lock"),
+        now,
+        None,
+    );
+
+    assert_eq!(report.exit_code(), 2);
+    let summary = report.summary.unwrap();
+    assert_eq!(summary.excluded_missing_packages, 1);
+    assert_eq!(summary.failed_packages, 1);
+    assert_eq!(summary.checked_packages, 1);
+    assert_eq!(report.required_errors.len(), 1);
+    assert_eq!(report.required_errors[0].package.as_deref(), Some("flaky"));
+    assert_eq!(report.violations.len(), 1);
+    assert_eq!(report.violations[0].package, "young");
+}
+
+#[test]
 fn unsupported_entries_are_counted_before_exemptions() {
     let policy = policy::FreshnessPolicy::new(&report::Policy::new(
         Some(30),
@@ -149,11 +185,13 @@ fn unsupported_entries_are_counted_before_exemptions() {
 #[test]
 fn unavailable_warning_carries_the_package_spec() {
     let spec = "registry+https://example.test/index#anyhow";
-    let warning = unavailable_warning(&suggest::Outcome::Unavailable {
+    let warning = unavailable_warning(&suggest::Outcome {
         package: "anyhow".into(),
         package_spec: spec.into(),
         locked_version: "1.0.102".into(),
-        reason: "network error".into(),
+        kind: suggest::OutcomeKind::Unavailable {
+            reason: "network error".into(),
+        },
     })
     .unwrap();
 

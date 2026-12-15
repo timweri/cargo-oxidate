@@ -1,4 +1,4 @@
-use crate::suggest::{BlockerKind, Outcome};
+use crate::suggest::{BlockerKind, Outcome, OutcomeKind};
 use chrono::{DateTime, Utc};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,11 +8,13 @@ pub use json::render_json;
 
 /// A package's publish date and its resulting age, shared by both
 /// age-threshold violation kinds.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Aged {
     pub published: DateTime<Utc>,
     pub age_days: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum ViolationKind {
     TooNew(Aged),
     TooOld(Aged),
@@ -104,6 +106,8 @@ pub struct RunReport {
     /// None when suggestions were not requested. Otherwise, this contains
     /// every investigation outcome and may be empty.
     pub suggestions: Option<Vec<Outcome>>,
+    /// Manifest argument for nested projects and standalone lockfiles.
+    pub update_manifest: Option<String>,
     pub duration: Duration,
 }
 
@@ -117,6 +121,7 @@ impl RunReport {
             required_errors: Vec::new(),
             warnings: Vec::new(),
             suggestions: None,
+            update_manifest: None,
             duration: Duration::ZERO,
         }
     }
@@ -130,6 +135,7 @@ impl RunReport {
             required_errors: vec![Diagnostic::new("input", message.into())],
             warnings: Vec::new(),
             suggestions: None,
+            update_manifest: None,
             duration: Duration::ZERO,
         }
     }
@@ -247,12 +253,15 @@ pub fn print_report(report: &RunReport) {
     print_violations(&report.violations, &report.policy);
 
     if let Some(outcomes) = &report.suggestions {
-        print_suggestions(outcomes);
+        print_suggestions(outcomes, report.update_manifest.as_deref());
     }
 }
 
-fn print_suggestions(outcomes: &[Outcome]) {
-    let suggested: Vec<String> = outcomes.iter().filter_map(suggestion_line).collect();
+fn print_suggestions(outcomes: &[Outcome], manifest: Option<&str>) {
+    let suggested: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| suggestion_line(o, manifest))
+        .collect();
     let others: Vec<String> = outcomes.iter().filter_map(other_outcome_line).collect();
 
     if !suggested.is_empty() {
@@ -278,15 +287,12 @@ fn print_suggestions(outcomes: &[Outcome]) {
     }
 }
 
-fn suggestion_line(outcome: &Outcome) -> Option<String> {
-    let Outcome::Suggest {
-        package_spec,
-        locked_version,
+fn suggestion_line(outcome: &Outcome, manifest: Option<&str>) -> Option<String> {
+    let OutcomeKind::Suggested {
         suggested_version,
         suggested_age_days,
         unverified_dependents,
-        ..
-    } = outcome
+    } = &outcome.kind
     else {
         return None;
     };
@@ -298,27 +304,60 @@ fn suggestion_line(outcome: &Outcome) -> Option<String> {
             unverified_dependents.join(", ")
         )
     };
-    let command = update_command(package_spec, locked_version, suggested_version);
-    // The detail goes on its own line so the command line pastes into any shell.
+    let command = update_command(outcome, suggested_version, manifest);
+    // The detail goes on its own line so the command can be copied on its own.
     Some(format!(
         "  {command}\n      {suggested_version} is {suggested_age_days} days old{annotation}"
     ))
 }
 
 /// The `cargo update` command that applies a suggested downgrade.
-fn update_command(package_spec: &str, locked_version: &str, suggested_version: &str) -> String {
-    format!("cargo update -p {package_spec}@{locked_version} --precise {suggested_version}")
+fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&str>) -> String {
+    let Outcome {
+        package_spec,
+        locked_version,
+        ..
+    } = outcome;
+    let mut command =
+        format!("cargo update -p {package_spec}@{locked_version} --precise {suggested_version}");
+    if let Some(path) = manifest {
+        command.push_str(" --manifest-path ");
+        if path.starts_with('-') {
+            command.push_str("./");
+        }
+        if path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        {
+            command.push_str(path);
+        } else {
+            // A single quote ends a POSIX shell literal. Escape it outside
+            // the literal, then reopen it for the rest of the path.
+            command.push_str(&format!("'{}'", path.replace('\'', "'\\''")));
+        }
+    }
+    command
+}
+
+pub fn unavailable_message(outcome: &Outcome, reason: &str) -> String {
+    format!(
+        "Could not determine a downgrade for {}@{}: {reason}",
+        outcome.package_spec, outcome.locked_version
+    )
 }
 
 fn other_outcome_line(outcome: &Outcome) -> Option<String> {
-    match outcome {
-        Outcome::Suggest { .. } => None,
-        Outcome::Blocked {
-            package_spec,
-            locked_version,
+    let Outcome {
+        package_spec,
+        locked_version,
+        kind,
+        ..
+    } = outcome;
+    match kind {
+        OutcomeKind::Suggested { .. } => None,
+        OutcomeKind::Blocked {
             newest_compliant,
             blocker,
-            ..
         } => {
             let (name_and_version, source) = match &blocker.kind {
                 BlockerKind::Manifest => (blocker.name.clone(), blocker.name.clone()),
@@ -345,24 +384,15 @@ fn other_outcome_line(outcome: &Outcome) -> Option<String> {
             };
             Some(format!(
                 "  Downgrade blocked by dependency requirements for {package_spec}@{locked_version}: newest eligible version is {newest_compliant}, but {source} requires {}{also_suggested}",
-                blocker.req
+                blocker.requirement
             ))
         }
-        Outcome::NoCompliantVersion {
-            package_spec,
-            locked_version,
-            ..
-        } => Some(format!(
+        OutcomeKind::NoEligibleDowngrade => Some(format!(
             "  No eligible downgrade found for {package_spec}@{locked_version} within its compatible version range and age limits"
         )),
-        Outcome::Unavailable {
-            package_spec,
-            locked_version,
-            reason,
-            ..
-        } => Some(format!(
-            "  Could not determine a downgrade for {package_spec}@{locked_version}: {reason}"
-        )),
+        OutcomeKind::Unavailable { reason } => {
+            Some(format!("  {}", unavailable_message(outcome, reason)))
+        }
     }
 }
 
@@ -373,33 +403,29 @@ mod tests {
 
     #[test]
     fn non_suggest_outcome_lines_name_the_package_by_its_spec() {
-        let outcomes = [
-            Outcome::Blocked {
-                package: "anyhow".into(),
-                package_spec: "registry+https://example.com/index#anyhow".into(),
-                locked_version: "1.0.102".into(),
+        let kinds = [
+            OutcomeKind::Blocked {
                 newest_compliant: "1.0.100".into(),
                 blocker: Blocker {
                     name: "app".into(),
                     kind: BlockerKind::Manifest,
-                    req: "=1.0.102".into(),
+                    requirement: "=1.0.102".into(),
                     also_suggested: false,
                 },
             },
-            Outcome::NoCompliantVersion {
-                package: "anyhow".into(),
-                package_spec: "registry+https://example.com/index#anyhow".into(),
-                locked_version: "1.0.102".into(),
-            },
-            Outcome::Unavailable {
-                package: "anyhow".into(),
-                package_spec: "registry+https://example.com/index#anyhow".into(),
-                locked_version: "1.0.102".into(),
+            OutcomeKind::NoEligibleDowngrade,
+            OutcomeKind::Unavailable {
                 reason: "offline".into(),
             },
         ];
-        for outcome in &outcomes {
-            let line = other_outcome_line(outcome).unwrap();
+        for kind in kinds {
+            let outcome = Outcome {
+                package: "anyhow".into(),
+                package_spec: "registry+https://example.com/index#anyhow".into(),
+                locked_version: "1.0.102".into(),
+                kind,
+            };
+            let line = other_outcome_line(&outcome).unwrap();
             assert!(
                 line.contains("for registry+https://example.com/index#anyhow@1.0.102"),
                 "{line}"
@@ -411,16 +437,18 @@ mod tests {
     fn blocker_line_qualifies_the_blocker_only_when_its_spec_is_not_the_bare_name() {
         let spec = "registry+https://example.com/index#clap";
         let tail = |kind: BlockerKind, also_suggested| {
-            let line = other_outcome_line(&Outcome::Blocked {
+            let line = other_outcome_line(&Outcome {
                 package: "clap_derive".into(),
                 package_spec: "clap_derive".into(),
                 locked_version: "4.6.9".into(),
-                newest_compliant: "4.6.7".into(),
-                blocker: Blocker {
-                    name: "clap".into(),
-                    kind,
-                    req: "=4.6.9".into(),
-                    also_suggested,
+                kind: OutcomeKind::Blocked {
+                    newest_compliant: "4.6.7".into(),
+                    blocker: Blocker {
+                        name: "clap".into(),
+                        kind,
+                        requirement: "=4.6.9".into(),
+                        also_suggested,
+                    },
                 },
             })
             .unwrap();

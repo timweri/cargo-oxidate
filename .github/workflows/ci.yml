@@ -22,8 +22,17 @@ jobs:
   # Self-test: run the action against its own lockfile
   integration:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: target/action
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Check the cache opt-out with a custom target directory
+        uses: ./
+        with:
+          cargo-lock-path: tests/fixtures/duplicate_sources/Cargo.lock
+          min-age-days: '14'
+          exempt-packages: anyhow
+          cache-responses: 'false'
       - name: Run cargo-oxidate on self
         uses: ./
         with:

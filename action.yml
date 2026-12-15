@@ -61,9 +61,10 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         cd "$ACTION_PATH"
-        cargo build --release
+        target_dir="${CARGO_TARGET_DIR:-target}"
+        cargo build --release --target-dir "$target_dir"
         mkdir -p ~/.cargo-oxidate-bin
-        cp target/release/cargo-oxidate ~/.cargo-oxidate-bin/
+        cp "$target_dir/release/cargo-oxidate" ~/.cargo-oxidate-bin/
 
     - name: Resolve cache path
       if: inputs.cache-responses == 'true'
@@ -94,9 +95,8 @@ runs:
         INPUT_SUGGEST_FIX: ${{ inputs.suggest-fix }}
         CARGO_OXIDATE_CACHE_PATH: ${{ steps.cache-path.outputs.path }}
       run: |
-        # Ensure cache directory exists
-        if [ -n "$CARGO_OXIDATE_CACHE_PATH" ]; then
-          mkdir -p "$(dirname "$CARGO_OXIDATE_CACHE_PATH")"
+        if [ -z "$CARGO_OXIDATE_CACHE_PATH" ]; then
+          unset CARGO_OXIDATE_CACHE_PATH
         fi
 
         ARGS=("$INPUT_CARGO_LOCK_PATH")

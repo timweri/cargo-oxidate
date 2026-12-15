@@ -1,13 +1,14 @@
-use crate::lockfile::Package;
-use crate::report::{Aged, Policy, Violation, ViolationKind};
+use crate::report::{Aged, Policy, ViolationKind};
 use chrono::{DateTime, Utc};
 
-/// The freshness rule: minimum and maximum age thresholds, an exempt list,
-/// and what to do when a publish date cannot be determined.
-///
-/// Constructed once and evaluated per package. `evaluate` is a pure function
-/// of a package, a publish-date lookup result, and a timestamp, so it's
-/// testable without a network connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Compliant { age_days: i64 },
+    ExcludedMissing,
+    Violation(ViolationKind),
+}
+
+/// Validated age thresholds, exemptions and missing-date behavior.
 pub struct FreshnessPolicy {
     policy: Policy,
 }
@@ -39,58 +40,39 @@ impl FreshnessPolicy {
         &self.policy
     }
 
-    pub fn excludes_missing(&self) -> bool {
-        self.policy.exclude_missing
-    }
-
-    /// Evaluates a package against the policy given its publish date (`None`
-    /// when crates.io confirms the version is missing) and the current time.
-    pub fn evaluate(
-        &self,
-        pkg: &Package,
-        published: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) -> Vec<Violation> {
-        let violation = |kind| Violation {
-            package: pkg.name.clone(),
-            version: pkg.version.clone(),
-            kind,
-        };
-
+    /// A missing date means crates.io confirmed the version is absent.
+    /// Transport failures are handled separately by the caller.
+    pub fn evaluate(&self, published: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Decision {
         let Some(published) = published else {
-            let missing = ViolationKind::MissingPublishDate {
-                reason: "crates.io did not return this package version".to_string(),
-            };
             return if self.policy.exclude_missing {
-                vec![]
+                Decision::ExcludedMissing
             } else {
-                vec![violation(missing)]
+                Decision::Violation(ViolationKind::MissingPublishDate {
+                    reason: "crates.io did not return this package version".to_string(),
+                })
             };
         };
 
         let age_days = (now - published).num_days();
-        let aged = || Aged {
+        let aged = Aged {
             published,
             age_days,
         };
-        let mut violations = Vec::new();
-
         if self
             .policy
             .min_age_days
             .is_some_and(|min| age_days < min as i64)
         {
-            violations.push(violation(ViolationKind::TooNew(aged())));
-        }
-        if self
+            Decision::Violation(ViolationKind::TooNew(aged))
+        } else if self
             .policy
             .max_age_days
             .is_some_and(|max| age_days > max as i64)
         {
-            violations.push(violation(ViolationKind::TooOld(aged())));
+            Decision::Violation(ViolationKind::TooOld(aged))
+        } else {
+            Decision::Compliant { age_days }
         }
-
-        violations
     }
 }
 
@@ -98,16 +80,6 @@ impl FreshnessPolicy {
 mod tests {
     use super::*;
     use chrono::Duration;
-
-    fn pkg() -> Package {
-        Package {
-            name: "serde".to_string(),
-            version: "1.0.0".to_string(),
-            is_registry: true,
-            source: None,
-            dependencies: vec![],
-        }
-    }
 
     #[test]
     fn new_validates_thresholds() {
@@ -140,30 +112,27 @@ mod tests {
 
     #[test]
     fn age_thresholds_are_inclusive_and_independent() {
-        // (min, max, package age in days, expected violations as (kind, age))
-        let cases: [(_, _, _, &[(&str, i64)]); 7] = [
-            (Some(7), None, 7, &[]),
-            (None, Some(365), 365, &[]),
-            (Some(7), None, 6, &[("too new", 6)]),
-            (None, Some(365), 366, &[("too old", 366)]),
-            (Some(7), Some(365), 1, &[("too new", 1)]),
-            (Some(7), Some(365), 400, &[("too old", 400)]),
-            (Some(7), Some(365), 100, &[]),
-        ];
-        let now = Utc::now();
+        use Decision::{Compliant, Violation};
+        use ViolationKind::{TooNew, TooOld};
 
+        let now = Utc::now();
+        let aged = |age_days| Aged {
+            published: now - Duration::days(age_days),
+            age_days,
+        };
+        let cases = [
+            (Some(7), None, 7, Compliant { age_days: 7 }),
+            (None, Some(365), 365, Compliant { age_days: 365 }),
+            (Some(7), None, 6, Violation(TooNew(aged(6)))),
+            (None, Some(365), 366, Violation(TooOld(aged(366)))),
+            (Some(7), Some(365), 1, Violation(TooNew(aged(1)))),
+            (Some(7), Some(365), 400, Violation(TooOld(aged(400)))),
+            (Some(7), Some(365), 100, Compliant { age_days: 100 }),
+        ];
         for (min, max, age, expected) in cases {
             let policy = FreshnessPolicy::new(&Policy::new(min, max, false, vec![])).unwrap();
-            let violations = policy.evaluate(&pkg(), Some(now - Duration::days(age)), now);
-            let actual: Vec<_> = violations
-                .iter()
-                .map(|v| match &v.kind {
-                    ViolationKind::TooNew(aged) => ("too new", aged.age_days),
-                    ViolationKind::TooOld(aged) => ("too old", aged.age_days),
-                    ViolationKind::MissingPublishDate { .. } => panic!("unexpected missing date"),
-                })
-                .collect();
-            assert_eq!(actual, expected, "min={min:?} max={max:?} age={age}");
+            let decision = policy.evaluate(Some(aged(age).published), now);
+            assert_eq!(decision, expected, "min={min:?} max={max:?} age={age}");
         }
     }
 
@@ -172,11 +141,9 @@ mod tests {
         let now = Utc::now();
         let policy = FreshnessPolicy::new(&Policy::new(Some(7), None, false, vec![])).unwrap();
 
-        let violations = policy.evaluate(&pkg(), None, now);
-        assert_eq!(violations.len(), 1);
         assert!(matches!(
-            violations[0].kind,
-            ViolationKind::MissingPublishDate { .. }
+            policy.evaluate(None, now),
+            Decision::Violation(ViolationKind::MissingPublishDate { .. })
         ));
     }
 
@@ -185,7 +152,7 @@ mod tests {
         let now = Utc::now();
         let policy = FreshnessPolicy::new(&Policy::new(Some(7), None, true, vec![])).unwrap();
 
-        assert!(policy.evaluate(&pkg(), None, now).is_empty());
+        assert_eq!(policy.evaluate(None, now), Decision::ExcludedMissing);
     }
 
     #[test]
