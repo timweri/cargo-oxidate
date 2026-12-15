@@ -2,7 +2,7 @@ use chrono::{Duration, Utc};
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tar::Builder;
 use tempfile::{TempDir, tempdir};
@@ -38,7 +38,7 @@ fn edit_cache(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
     fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
 }
 
-fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> std::path::PathBuf {
+fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
     let now = Utc::now();
     let mut publish_dates = serde_json::Map::new();
     let mut all_versions = serde_json::Map::new();
@@ -88,17 +88,20 @@ fn copied_fixture() -> TempDir {
     let temp = tempdir().unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/suggest_fix_e2e");
     fs::create_dir(temp.path().join("app")).unwrap();
-    for file in ["Cargo.toml", "Cargo.lock", "app/Cargo.toml"] {
-        fs::copy(fixture.join(file), temp.path().join(file)).unwrap();
+    // Cargo omits nested packages from the published archive.
+    for file in ["Cargo.toml.in", "Cargo.lock", "app/Cargo.toml.in"] {
+        fs::copy(
+            fixture.join(file),
+            temp.path().join(file.trim_end_matches(".in")),
+        )
+        .unwrap();
     }
     temp
 }
 
-#[test]
-fn suggest_fix_cli_reports_mixed_outcomes_and_preserves_project_files() {
-    let project = copied_fixture();
+fn mixed_cache(dir: &Path, gamma_requirement: &str) -> PathBuf {
     let cache = write_cache(
-        project.path(),
+        dir,
         &[
             ("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
             ("beta", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
@@ -108,15 +111,16 @@ fn suggest_fix_cli_reports_mixed_outcomes_and_preserves_project_files() {
         ],
     );
     edit_cache(&cache, |cache| {
-        cache["index_records"]["consumer"]["records"] = serde_json::json!([{
-            "vers": "2.0.0",
-            "yanked": false,
-            "deps": [
-                { "name": "gamma", "req": "^1.5", "kind": null, "target": null, "optional": false, "package": null }
-            ]
-        }]);
+        cache["index_records"]["consumer"]["records"][0]["deps"] =
+            serde_json::json!([{"name": "gamma", "req": gamma_requirement}]);
     });
+    cache
+}
 
+#[test]
+fn suggest_fix_cli_reports_mixed_outcomes_and_preserves_project_files() {
+    let project = copied_fixture();
+    let cache = mixed_cache(project.path(), "^1.5");
     let manifest_before = fs::read(project.path().join("Cargo.toml")).unwrap();
     let lock_before = fs::read(project.path().join("Cargo.lock")).unwrap();
     let output = run_suggest_fix(project.path(), &cache);
@@ -222,39 +226,7 @@ fn suggest_fix_cli_reports_excluded_lower_versions_as_no_eligible_downgrade() {
 #[test]
 fn suggest_fix_cli_retains_best_effort_qualification() {
     let project = copied_fixture();
-    let lock = fs::read_to_string(project.path().join("Cargo.lock")).unwrap();
-    let epsilon = "\n[[package]]\nname = \"epsilon\"\nversion = \"1.5.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
-    fs::write(
-        project.path().join("Cargo.lock"),
-        lock.replace(
-            " \"gamma\",\n]",
-            " \"gamma\",\n \"epsilon 1.5.0 (registry+https://github.com/rust-lang/crates.io-index)\",\n]",
-        ) + epsilon,
-    )
-    .unwrap();
-    let cache = write_cache(
-        project.path(),
-        &[
-            ("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("beta", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("gamma", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("delta", "1.5.0", 2, vec![("1.5.0", 2)]),
-            ("epsilon", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("consumer", "2.0.0", 100, vec![("2.0.0", 100)]),
-        ],
-    );
-    edit_cache(&cache, |cache| {
-        // The record must be for the locked `2.0.0`, or the cache treats it as
-        // a miss and the run reaches out to the network. The unparseable `req`
-        // is what leaves the requirement unverified.
-        cache["index_records"]["consumer"]["records"] = serde_json::json!([{
-            "vers": "2.0.0",
-            "yanked": false,
-            "deps": [
-                { "name": "gamma", "req": "not a requirement", "kind": null, "target": null, "optional": false, "package": null }
-            ]
-        }]);
-    });
+    let cache = mixed_cache(project.path(), "not a requirement");
     let output = run_suggest_fix(project.path(), &cache);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
@@ -413,7 +385,12 @@ fn suggest_fix_with_no_too_new_violations_does_not_warn_about_a_missing_manifest
     let project = tempdir().unwrap();
     fs::write(
         project.path().join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"clean\"\nversion = \"0.1.0\"\n",
+        r#"version = 4
+
+[[package]]
+name = "clean"
+version = "0.1.0"
+"#,
     )
     .unwrap();
 
@@ -582,7 +559,36 @@ fn suggest_fix_cli_qualifies_an_ambiguous_blocker_in_text_and_json() {
     .unwrap();
     fs::write(
         project.path().join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"consumer 2.0.0 (git+https://example.com/consumer#0000000000000000000000000000000000000000)\",\n \"consumer 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)\",\n]\n\n[[package]]\nname = \"consumer\"\nversion = \"2.0.0\"\nsource = \"git+https://example.com/consumer#0000000000000000000000000000000000000000\"\n\n[[package]]\nname = \"consumer\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\ndependencies = [\n \"gamma\",\n]\n\n[[package]]\nname = \"gamma\"\nversion = \"1.5.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+        r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "consumer 2.0.0 (git+https://example.com/consumer#0000000000000000000000000000000000000000)",
+ "consumer 2.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "consumer"
+version = "2.0.0"
+source = "git+https://example.com/consumer#0000000000000000000000000000000000000000"
+
+[[package]]
+name = "consumer"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+dependencies = [
+ "gamma",
+]
+
+[[package]]
+name = "gamma"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+"#,
     )
     .unwrap();
     let cache = write_cache(
@@ -593,13 +599,8 @@ fn suggest_fix_cli_qualifies_an_ambiguous_blocker_in_text_and_json() {
         ],
     );
     edit_cache(&cache, |cache| {
-        cache["index_records"]["consumer"]["records"] = serde_json::json!([{
-            "vers": "2.0.0",
-            "yanked": false,
-            "deps": [
-                { "name": "gamma", "req": "^1.5", "kind": null, "target": null, "optional": false, "package": null }
-            ]
-        }]);
+        cache["index_records"]["consumer"]["records"][0]["deps"] =
+            serde_json::json!([{"name": "gamma", "req": "^1.5"}]);
     });
     let spec = "registry+https://github.com/rust-lang/crates.io-index#consumer";
 
@@ -648,7 +649,39 @@ fn suggest_fix_cli_labels_an_ambiguous_unverified_dependent_by_spec() {
     fs::write(
         project.path().join("Cargo.lock"),
         format!(
-            "version = 4\n\n[[package]]\nname = \"root\"\nversion = \"0.1.0\"\ndependencies = [\n \"app 1.0.0 ({git})\",\n \"app 1.0.0 ({registry})\",\n]\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\nsource = \"{git}\"\ndependencies = [\n \"gamma\",\n]\n\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\nsource = \"{registry}\"\nchecksum = \"{checksum}\"\ndependencies = [\n \"gamma\",\n]\n\n[[package]]\nname = \"gamma\"\nversion = \"1.5.0\"\nsource = \"{registry}\"\nchecksum = \"{checksum}\"\n"
+            r#"version = 4
+
+[[package]]
+name = "root"
+version = "0.1.0"
+dependencies = [
+ "app 1.0.0 ({git})",
+ "app 1.0.0 ({registry})",
+]
+
+[[package]]
+name = "app"
+version = "1.0.0"
+source = "{git}"
+dependencies = [
+ "gamma",
+]
+
+[[package]]
+name = "app"
+version = "1.0.0"
+source = "{registry}"
+checksum = "{checksum}"
+dependencies = [
+ "gamma",
+]
+
+[[package]]
+name = "gamma"
+version = "1.5.0"
+source = "{registry}"
+checksum = "{checksum}"
+"#
         ),
     )
     .unwrap();
@@ -660,13 +693,8 @@ fn suggest_fix_cli_labels_an_ambiguous_unverified_dependent_by_spec() {
         ],
     );
     edit_cache(&cache, |cache| {
-        cache["index_records"]["app"]["records"] = serde_json::json!([{
-            "vers": "1.0.0",
-            "yanked": false,
-            "deps": [
-                { "name": "gamma", "req": "^1.0", "kind": null, "target": null, "optional": false, "package": null }
-            ]
-        }]);
+        cache["index_records"]["app"]["records"][0]["deps"] =
+            serde_json::json!([{"name": "gamma", "req": "^1.0"}]);
     });
     let label = "git+https://example.com/app#app";
 
