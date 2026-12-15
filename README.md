@@ -1,103 +1,95 @@
 # cargo-oxidate
 
-Check `Cargo.lock` for packages that are too new (supply chain risk) or too old (staleness/CVE risk).
+Flag crates.io releases in `Cargo.lock` that are too new or too old.
+The check covers direct and transitive dependencies. It skips Git, path and alternate registry dependencies.
 
-## Installation
+## Quick start
+
+From your workspace root, flag releases younger than 14 days or older than 730 days.
 
 ```sh
 cargo install cargo-oxidate --locked
-```
-
-## Usage
-
-```sh
-# As a cargo subcommand
 cargo oxidate --min-age-days 14 --max-age-days 730
-
-# Direct invocation
-cargo-oxidate Cargo.lock --min-age-days 14 --max-age-days 730
 ```
 
-## Options
+Use either limit or both. A two-day-old release fails this check.
 
-| Flag | Description |
-|------|-------------|
-| `--min-age-days N` | Reject packages newer than N days (supply chain security). At most 100000, and not above `--max-age-days` |
-| `--max-age-days N` | Reject packages older than N days (staleness). At most 100000 |
-| `--exempt pkg1,pkg2` | Packages to skip |
-| `--exclude-missing` | Accept packages with unknown publish dates |
-| `--timeout N` | HTTP timeout in seconds, 1–86400 (default: 10) |
-| `--suggest-fix` | For "too new" violations, suggest `cargo update` commands to downgrade |
-| `--include-prerelease` | Modifier for `--suggest-fix`. Consider prerelease versions as suggestion candidates. |
-| `--cache-path PATH` | Enable response caching at PATH (or set `CARGO_OXIDATE_CACHE_PATH`) |
-| `--cache-max-age-hours N` | Max age for cached version listings, at most 10000000 (default: 24) |
-| `--quiet` | Suppress start and per-package progress messages |
-| `--verbose` | Show each package as it is checked |
-| `--format text\|json` | Render the final result as text (default) or JSON |
-
-At least one of `--min-age-days` or `--max-age-days` must be specified.
-
-## `--suggest-fix`
-
-`--suggest-fix` prints a `cargo update --precise` command for the newest eligible downgrade of
-each package that is too new. It checks dependency requirements it can verify from `Cargo.lock`
-and workspace manifests. Suggested versions also satisfy `--max-age-days` when it is set.
-
-Check the workspace root's `Cargo.lock` and run suggestions from the directory where you ran
-the check. For nested projects, commands include `--manifest-path` with POSIX shell quoting
-when needed. Snapshots and stale copies in workspace members get age checks only.
-For a standalone lockfile, restore its matching `Cargo.toml` beside it before applying updates.
-
-Registry requirements come from the crates.io index. An optional registry declaration that cannot
-be confirmed active is shown as unverified. Target-specific registry declarations are enforced.
-For local and workspace manifests, the tool does not determine feature or target activation, so it
-treats every declared requirement, including optional and target-specific ones, as mandatory.
-
-Suggestions are best effort. The tool does not run Cargo's resolver or build your project, so Cargo
-can still reject a suggested command. Apply suggestions in order, then run the command again and
-run your tests.
-
-## JSON output
-
-`--format json` prints one JSON document with `schema_version` 2.
-
-## Exit Codes
-
-| Code | Meaning |
-|------|---------|
-| `0` | No dependency age violations |
-| `1` | Dependency age violations found |
-| `2` | Invalid input or incomplete required check |
-
-## Caching
-
-Repeat runs can reuse crates.io API responses by passing `--cache-path`:
-
-```sh
-cargo oxidate --cache-path .cache/oxidate.json --min-age-days 14
+```text
+widget@1.2.3: Below minimum age 14 days (published 2026-12-13, 2 days old)
 ```
 
-Use a regular file for the cache. The check leaves unreadable and unsupported files
-untouched. Before saving, it checks for changed contents and refuses to replace symlinks.
+## Results
 
-Per-version publish dates are cached indefinitely (they're immutable on crates.io). Per-crate version listings expire after `--cache-max-age-hours` (default 24h) so newly published versions are picked up.
+| Exit | Meaning |
+| --- | --- |
+| `0` | No violations |
+| `1` | A release falls outside the age limits or has a missing publish date |
+| `2` | Invalid input or an incomplete check |
 
-To respect the crates.io API rate limit, requests are spaced one second apart, so a cold-cache run takes about one second per crate.
+`--exclude-missing` skips confirmed missing dates. Failed publish date lookups still cause exit code `2`.
 
-## GitHub Action
+`--format json` writes one JSON report to stdout (schema v2). Diagnostics go to stderr.
 
-This tool is also available as a GitHub Action. See [examples/usage.yml](examples/usage.yml) or use it in your workflow:
+## GitHub Actions
+
+Add this step after checkout or see the [full workflow](https://github.com/timweri/cargo-oxidate/blob/main/examples/usage.yml).
 
 ```yaml
 - uses: timweri/cargo-oxidate@v0.3.1
   with:
     min-age-days: 14
     max-age-days: 730
-    cache-responses: true  # default; set to 'false' to disable
 ```
 
-When `cache-responses` is enabled (the default), the action caches crates.io responses using the selected `Cargo.lock` hash. Its compiled binary is cached separately by the referenced cargo-oxidate action version, so dependency changes in the consuming repository do not trigger a rebuild of this tool.
+The Action caches responses by default. Set [`cache-responses`](https://github.com/timweri/cargo-oxidate/blob/main/action.yml) to `false` to opt out.
 
-## License
+## Suggest downgrades
 
-MIT
+```sh
+cargo oxidate --min-age-days 14 --max-age-days 730 --suggest-fix
+```
+
+For each release that’s too new, `--suggest-fix` looks for the newest eligible downgrade.
+It prints a command when it finds one and leaves `Cargo.lock` unchanged.
+
+```text
+cargo update -p widget@1.2.3 --precise 1.2.2
+```
+
+Review and run the commands in order from the same directory. Cargo may reject a suggestion.
+Rerun the check and your tests afterward.
+
+<details>
+<summary>Workspace and dependency rules</summary>
+
+Use the workspace root’s `Cargo.lock`. Snapshots and stale member copies get age checks only.
+For a standalone lockfile, restore its matching `Cargo.toml` before applying updates.
+
+Suggestions respect age limits and verifiable requirements, including target-specific
+and optional local requirements. Optional registry dependencies appear as unverified
+when the tool cannot confirm they are active.
+
+</details>
+
+## Caching
+
+The CLI spaces crates.io API requests one second apart. Caching speeds up repeat checks.
+
+```sh
+cargo oxidate --min-age-days 14 --max-age-days 730 --cache-path .cache/oxidate.json
+```
+
+You can also set `CARGO_OXIDATE_CACHE_PATH`. Use a regular file.
+Publish dates stay cached indefinitely. Version listings expire after 24 hours by default.
+
+## CLI reference
+
+Use `--exempt foo,bar` to skip packages by name. See `cargo oxidate --help` for all flags.
+
+| Option | Range | Default |
+| --- | --- | --- |
+| `--min-age-days`, `--max-age-days` | 0–100,000 days, minimum ≤ maximum | None |
+| `--timeout` | 1–86,400 seconds | 10 |
+| `--cache-max-age-hours` | 0–10,000,000 hours | 24 |
+
+[MIT license](https://github.com/timweri/cargo-oxidate/blob/main/LICENSE)
