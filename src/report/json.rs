@@ -1,10 +1,10 @@
 use super::{Diagnostic, RunReport, Summary, Violation, ViolationKind, update_command};
-use crate::suggest::{BlockerKind, Outcome};
+use crate::suggest::{Outcome, OutcomeKind};
 use chrono::SecondsFormat;
 use serde::Serialize;
 
 #[derive(Serialize)]
-struct JsonReport {
+struct JsonReport<'a> {
     schema_version: u8,
     status: &'static str,
     lockfile: String,
@@ -13,7 +13,7 @@ struct JsonReport {
     violations: Vec<JsonViolation>,
     warnings: Vec<JsonDiagnostic>,
     errors: Vec<JsonDiagnostic>,
-    suggestions: Option<Vec<JsonSuggestion>>,
+    suggestions: Option<Vec<JsonSuggestion<'a>>>,
 }
 
 #[derive(Serialize)]
@@ -67,42 +67,12 @@ struct JsonDiagnostic {
     package_spec: Option<String>,
 }
 
-#[derive(Serialize, Default)]
-struct JsonSuggestion {
-    kind: &'static str,
-    package: String,
-    locked_version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    package_spec: Option<String>,
+#[derive(Serialize)]
+struct JsonSuggestion<'a> {
+    #[serde(flatten)]
+    outcome: &'a Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suggested_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suggested_age_days: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unverified_dependents: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    newest_compliant: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    blocker: Option<JsonBlocker>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-}
-
-#[derive(Serialize)]
-struct JsonBlocker {
-    /// `"package"` or `"manifest"`.
-    kind: &'static str,
-    name: String,
-    /// Present for package blockers only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-    /// Present for package blockers only: the bare name when unambiguous.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    package_spec: Option<String>,
-    requirement: String,
-    also_suggested: bool,
 }
 
 impl JsonSummary {
@@ -164,86 +134,14 @@ fn diagnostic_json(diagnostic: &Diagnostic) -> JsonDiagnostic {
     }
 }
 
-fn suggestion_json(outcome: &Outcome) -> JsonSuggestion {
-    match outcome {
-        Outcome::Suggest {
-            package,
-            package_spec,
-            locked_version,
-            suggested_version,
-            suggested_age_days,
-            unverified_dependents,
-        } => JsonSuggestion {
-            kind: "suggested",
-            package: package.clone(),
-            locked_version: locked_version.clone(),
-            package_spec: Some(package_spec.clone()),
-            command: Some(update_command(
-                package_spec,
-                locked_version,
-                suggested_version,
-            )),
-            suggested_version: Some(suggested_version.clone()),
-            suggested_age_days: Some(*suggested_age_days),
-            unverified_dependents: Some(unverified_dependents.clone()),
-            ..Default::default()
-        },
-        Outcome::Blocked {
-            package,
-            package_spec,
-            locked_version,
-            newest_compliant,
-            blocker,
-        } => JsonSuggestion {
-            kind: "blocked",
-            package: package.clone(),
-            locked_version: locked_version.clone(),
-            package_spec: Some(package_spec.clone()),
-            newest_compliant: Some(newest_compliant.clone()),
-            blocker: Some({
-                let (kind, version, package_spec) = match &blocker.kind {
-                    BlockerKind::Package {
-                        version,
-                        package_spec,
-                    } => ("package", Some(version), Some(package_spec)),
-                    BlockerKind::Manifest => ("manifest", None, None),
-                };
-                JsonBlocker {
-                    kind,
-                    name: blocker.name.clone(),
-                    version: version.cloned(),
-                    package_spec: package_spec.cloned(),
-                    requirement: blocker.req.clone(),
-                    also_suggested: blocker.also_suggested,
-                }
-            }),
-            ..Default::default()
-        },
-        Outcome::NoCompliantVersion {
-            package,
-            package_spec,
-            locked_version,
-        } => JsonSuggestion {
-            kind: "no_eligible_downgrade",
-            package: package.clone(),
-            locked_version: locked_version.clone(),
-            package_spec: Some(package_spec.clone()),
-            ..Default::default()
-        },
-        Outcome::Unavailable {
-            package,
-            package_spec,
-            locked_version,
-            reason,
-        } => JsonSuggestion {
-            kind: "unavailable",
-            package: package.clone(),
-            locked_version: locked_version.clone(),
-            package_spec: Some(package_spec.clone()),
-            reason: Some(reason.clone()),
-            ..Default::default()
-        },
-    }
+fn suggestion_json(outcome: &Outcome) -> JsonSuggestion<'_> {
+    let command = match &outcome.kind {
+        OutcomeKind::Suggested {
+            suggested_version, ..
+        } => Some(update_command(outcome, suggested_version)),
+        _ => None,
+    };
+    JsonSuggestion { outcome, command }
 }
 
 /// Serializes a CLI report as schema version 2.
@@ -285,6 +183,7 @@ pub fn render_json(report: &RunReport) -> serde_json::Result<String> {
 mod tests {
     use super::*;
     use crate::report::{Aged, Policy, RunReport, Summary, Violation};
+    use crate::suggest::BlockerKind;
     use serde_json::json;
 
     fn completed_report(summary: Summary) -> RunReport {
@@ -401,39 +300,46 @@ mod tests {
     fn suggestion_variants_preserve_commands_constraints_and_uncertainty() {
         let mut report = completed_report(Summary::default());
         report.suggestions = Some(vec![
-            Outcome::Suggest {
+            Outcome {
                 package: "widget".into(),
                 package_spec: "registry+https://example.test/index#widget".into(),
                 locked_version: "2.0.0".into(),
-                suggested_version: "1.9.0".into(),
-                suggested_age_days: 30,
-                unverified_dependents: vec!["consumer".into()],
+                kind: OutcomeKind::Suggested {
+                    suggested_version: "1.9.0".into(),
+                    suggested_age_days: 30,
+                    unverified_dependents: vec!["consumer".into()],
+                },
             },
-            Outcome::Blocked {
+            Outcome {
                 package: "blocked".into(),
                 package_spec: "registry+https://example.test/index#blocked".into(),
                 locked_version: "2.0.0".into(),
-                newest_compliant: "1.9.0".into(),
-                blocker: crate::suggest::Blocker {
-                    name: "consumer".into(),
-                    kind: BlockerKind::Package {
-                        version: "3.0.0".into(),
-                        package_spec: "consumer".into(),
+                kind: OutcomeKind::Blocked {
+                    newest_compliant: "1.9.0".into(),
+                    blocker: crate::suggest::Blocker {
+                        name: "consumer".into(),
+                        kind: BlockerKind::Package {
+                            version: "3.0.0".into(),
+                            package_spec: "consumer".into(),
+                        },
+                        requirement: "^2".into(),
+                        also_suggested: true,
                     },
-                    req: "^2".into(),
-                    also_suggested: true,
                 },
             },
-            Outcome::NoCompliantVersion {
+            Outcome {
                 package: "none".into(),
                 package_spec: "none".into(),
                 locked_version: "2.0.0".into(),
+                kind: OutcomeKind::NoEligibleDowngrade,
             },
-            Outcome::Unavailable {
+            Outcome {
                 package: "unavailable".into(),
                 package_spec: "registry+https://example.test/index#unavailable".into(),
                 locked_version: "2.0.0".into(),
-                reason: "registry request failed".into(),
+                kind: OutcomeKind::Unavailable {
+                    reason: "registry request failed".into(),
+                },
             },
         ]);
 
@@ -485,19 +391,21 @@ mod tests {
     #[test]
     fn qualified_blocker_emits_its_package_spec() {
         let mut report = completed_report(Summary::default());
-        report.suggestions = Some(vec![Outcome::Blocked {
+        report.suggestions = Some(vec![Outcome {
             package: "clap_derive".into(),
             package_spec: "clap_derive".into(),
             locked_version: "4.6.9".into(),
-            newest_compliant: "4.6.7".into(),
-            blocker: crate::suggest::Blocker {
-                name: "clap".into(),
-                kind: BlockerKind::Package {
-                    version: "4.6.9".into(),
-                    package_spec: "registry+https://example.test/index#clap".into(),
+            kind: OutcomeKind::Blocked {
+                newest_compliant: "4.6.7".into(),
+                blocker: crate::suggest::Blocker {
+                    name: "clap".into(),
+                    kind: BlockerKind::Package {
+                        version: "4.6.9".into(),
+                        package_spec: "registry+https://example.test/index#clap".into(),
+                    },
+                    requirement: "=4.6.9".into(),
+                    also_suggested: false,
                 },
-                req: "=4.6.9".into(),
-                also_suggested: false,
             },
         }]);
 
@@ -517,16 +425,18 @@ mod tests {
     #[test]
     fn manifest_blocker_has_a_kind_and_neither_version_nor_package_spec() {
         let mut report = completed_report(Summary::default());
-        report.suggestions = Some(vec![Outcome::Blocked {
+        report.suggestions = Some(vec![Outcome {
             package: "clap_derive".into(),
             package_spec: "clap_derive".into(),
             locked_version: "4.6.9".into(),
-            newest_compliant: "4.6.7".into(),
-            blocker: crate::suggest::Blocker {
-                name: "app/Cargo.toml".into(),
-                kind: BlockerKind::Manifest,
-                req: "=4.6.9".into(),
-                also_suggested: false,
+            kind: OutcomeKind::Blocked {
+                newest_compliant: "4.6.7".into(),
+                blocker: crate::suggest::Blocker {
+                    name: "app/Cargo.toml".into(),
+                    kind: BlockerKind::Manifest,
+                    requirement: "=4.6.9".into(),
+                    also_suggested: false,
+                },
             },
         }]);
 

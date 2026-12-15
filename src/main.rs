@@ -257,21 +257,14 @@ fn check_packages<T: api::Transport>(
 
 /// The warning for a downgrade that could not be determined, if `outcome` is one.
 fn unavailable_warning(outcome: &suggest::Outcome) -> Option<report::Diagnostic> {
-    let suggest::Outcome::Unavailable {
-        package,
-        package_spec,
-        locked_version,
-        reason,
-    } = outcome
-    else {
+    let suggest::OutcomeKind::Unavailable { reason } = &outcome.kind else {
         return None;
     };
-    let message =
-        format!("Could not determine a downgrade for {package_spec}@{locked_version}: {reason}");
+    let message = report::unavailable_message(outcome, reason);
     Some(report::Diagnostic {
-        package: Some(package.clone()),
-        version: Some(locked_version.clone()),
-        package_spec: Some(package_spec.clone()),
+        package: Some(outcome.package.clone()),
+        version: Some(outcome.locked_version.clone()),
+        package_spec: Some(outcome.package_spec.clone()),
         ..report::Diagnostic::new("suggestion", message)
     })
 }

@@ -185,11 +185,13 @@ fn unsupported_entries_are_counted_before_exemptions() {
 #[test]
 fn unavailable_warning_carries_the_package_spec() {
     let spec = "registry+https://example.test/index#anyhow";
-    let warning = unavailable_warning(&suggest::Outcome::Unavailable {
+    let warning = unavailable_warning(&suggest::Outcome {
         package: "anyhow".into(),
         package_spec: spec.into(),
         locked_version: "1.0.102".into(),
-        reason: "network error".into(),
+        kind: suggest::OutcomeKind::Unavailable {
+            reason: "network error".into(),
+        },
     })
     .unwrap();
 

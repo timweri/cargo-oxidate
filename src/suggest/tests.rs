@@ -84,7 +84,6 @@ fn suggestions(
     violations: &[Violation],
     packages: &[Package],
     direct_requirements: &[DirectRequirement],
-    working_dir: &Path,
 ) -> Vec<Outcome> {
     let mut no_progress = |_| {};
     generate_suggestions(
@@ -92,7 +91,7 @@ fn suggestions(
         violations,
         packages,
         direct_requirements,
-        working_dir,
+        Path::new("/work"),
         &age_policy(None),
         false,
         now(),
@@ -100,92 +99,12 @@ fn suggestions(
     )
 }
 
-/// One-line rendering of an outcome for whole-value assertions. The
-/// package spec is shown only when it differs from the package name.
-fn summary(outcome: &Outcome) -> String {
-    match outcome {
-        Outcome::Suggest {
-            package,
-            package_spec,
-            suggested_version,
-            suggested_age_days,
-            unverified_dependents,
-            ..
-        } => {
-            let mut line = format!(
-                "{package}: suggest {suggested_version} ({suggested_age_days}d){}",
-                spec_suffix(package, package_spec)
-            );
-            if !unverified_dependents.is_empty() {
-                line += &format!(" unverified: {}", unverified_dependents.join(","));
-            }
-            line
-        }
-        Outcome::Blocked {
-            package,
-            package_spec,
-            newest_compliant,
-            blocker,
-            ..
-        } => {
-            let (version, blocker_spec) = match &blocker.kind {
-                BlockerKind::Package {
-                    version,
-                    package_spec,
-                } => (
-                    format!("@{version}"),
-                    // Shown only when it differs from the bare name.
-                    if *package_spec == blocker.name {
-                        String::new()
-                    } else {
-                        format!(" blocker_spec={package_spec}")
-                    },
-                ),
-                BlockerKind::Manifest => (String::new(), String::new()),
-            };
-            let also = if blocker.also_suggested {
-                " (also suggested)"
-            } else {
-                ""
-            };
-            format!(
-                "{package}: blocked at {newest_compliant} by {}{version} {}{also}{blocker_spec}{}",
-                blocker.name,
-                blocker.req,
-                spec_suffix(package, package_spec)
-            )
-        }
-        Outcome::NoCompliantVersion {
-            package,
-            package_spec,
-            ..
-        } => format!(
-            "{package}: no compliant version{}",
-            spec_suffix(package, package_spec)
-        ),
-        Outcome::Unavailable {
-            package,
-            package_spec,
-            reason,
-            ..
-        } => format!(
-            "{package}: unavailable ({reason}){}",
-            spec_suffix(package, package_spec)
-        ),
+fn suggested(version: &str, age_days: i64, unverified: &[&str]) -> OutcomeKind {
+    OutcomeKind::Suggested {
+        suggested_version: version.into(),
+        suggested_age_days: age_days,
+        unverified_dependents: unverified.iter().map(|s| (*s).into()).collect(),
     }
-}
-
-/// ` spec=...` when the spec differs from the package name, else empty.
-fn spec_suffix(package: &str, package_spec: &str) -> String {
-    if package_spec == package {
-        String::new()
-    } else {
-        format!(" spec={package_spec}")
-    }
-}
-
-fn summaries(outcomes: &[Outcome]) -> Vec<String> {
-    outcomes.iter().map(summary).collect()
 }
 
 fn v(s: &str) -> Version {
