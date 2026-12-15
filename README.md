@@ -35,7 +35,7 @@ widget@1.2.3: Below minimum age 14 days (published 2026-12-13, 2 days old)
 Add this step after checkout or see the [full workflow](https://github.com/timweri/cargo-oxidate/blob/main/examples/usage.yml).
 
 ```yaml
-- uses: timweri/cargo-oxidate@9120c3c1bc8a9c84da2d2ce29fb8045162272199
+- uses: timweri/cargo-oxidate@v0.3.1
   with:
     min-age-days: 14
     max-age-days: 730
