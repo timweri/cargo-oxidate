@@ -134,11 +134,14 @@ fn diagnostic_json(diagnostic: &Diagnostic) -> JsonDiagnostic {
     }
 }
 
-fn suggestion_json(outcome: &Outcome) -> JsonSuggestion<'_> {
+fn suggestion_json<'a>(
+    outcome: &'a Outcome,
+    manifest: Option<&std::path::Path>,
+) -> JsonSuggestion<'a> {
     let command = match &outcome.kind {
         OutcomeKind::Suggested {
             suggested_version, ..
-        } => Some(update_command(outcome, suggested_version)),
+        } => Some(update_command(outcome, suggested_version, manifest)),
         _ => None,
     };
     JsonSuggestion { outcome, command }
@@ -172,10 +175,12 @@ pub fn render_json(report: &RunReport) -> serde_json::Result<String> {
             .collect(),
         warnings: report.warnings.iter().map(diagnostic_json).collect(),
         errors: report.required_errors.iter().map(diagnostic_json).collect(),
-        suggestions: report
-            .suggestions
-            .as_ref()
-            .map(|outcomes| outcomes.iter().map(suggestion_json).collect()),
+        suggestions: report.suggestions.as_ref().map(|outcomes| {
+            outcomes
+                .iter()
+                .map(|o| suggestion_json(o, report.update_manifest.as_deref()))
+                .collect()
+        }),
     })
 }
 

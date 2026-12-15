@@ -91,7 +91,7 @@ fn suggestions(
         violations,
         packages,
         direct_requirements,
-        Path::new("/work"),
+        Path::new("/work/Cargo.lock"),
         &age_policy(None),
         false,
         now(),

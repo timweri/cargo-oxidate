@@ -44,7 +44,7 @@ pub fn load_direct_requirements(lockfile_dir: &Path) -> (Vec<DirectRequirement>,
 
     if !root_path.is_file() {
         warnings.push(format!(
-            "No Cargo.toml found beside the lockfile at {}; direct dependency requirements were not checked",
+            "No Cargo.toml found beside the lockfile at {}. Direct dependency requirements were not checked. Restore the matching Cargo.toml there before running suggested updates from the current directory.",
             lockfile_dir.display()
         ));
         return (vec![], warnings);

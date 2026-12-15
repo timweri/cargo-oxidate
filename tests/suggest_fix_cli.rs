@@ -320,11 +320,10 @@ fn suggest_fix_without_min_age_days_is_a_usage_error() {
 #[cfg(unix)]
 #[test]
 fn suggest_fix_uses_manifest_beside_the_symlinks_real_lockfile() {
-    // `decoy/Cargo.lock` is a symlink to `real/Cargo.lock`. Manifest discovery
-    // must follow the canonical path, or the decoy's permissive manifest
-    // (which doesn't declare `alpha`) would let the downgrade through.
+    // The decoy's manifest would let the downgrade through. Both the
+    // requirement check and the printed command must follow the symlink.
     let project = tempdir().unwrap();
-    let real_dir = project.path().join("real");
+    let real_dir = project.path().join("team's $project");
     let decoy_dir = project.path().join("decoy");
     fs::create_dir_all(&real_dir).unwrap();
     fs::create_dir_all(&decoy_dir).unwrap();
@@ -336,7 +335,21 @@ fn suggest_fix_uses_manifest_beside_the_symlinks_real_lockfile() {
     .unwrap();
     fs::write(
         real_dir.join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"alpha\",\n]\n\n[[package]]\nname = \"alpha\"\nversion = \"1.5.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+        r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "alpha",
+]
+
+[[package]]
+name = "alpha"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+"#,
     )
     .unwrap();
 
@@ -351,17 +364,15 @@ fn suggest_fix_uses_manifest_beside_the_symlinks_real_lockfile() {
         project.path(),
         &[("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)])],
     );
-    let output = run_oxidate(
-        project.path(),
-        &[
-            "decoy/Cargo.lock",
-            "--min-age-days",
-            "30",
-            "--suggest-fix",
-            "--cache-path",
-            cache.to_str().unwrap(),
-        ],
-    );
+    let args = [
+        "decoy/Cargo.lock",
+        "--min-age-days",
+        "30",
+        "--suggest-fix",
+        "--cache-path",
+        cache.to_str().unwrap(),
+    ];
+    let output = run_oxidate(project.path(), &args);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -374,6 +385,85 @@ fn suggest_fix_uses_manifest_beside_the_symlinks_real_lockfile() {
             && stdout.contains("^1.5"),
         "expected the real manifest's restriction on alpha to be reported; stdout was:\n{stdout}"
     );
+
+    fs::write(
+        real_dir.join("Cargo.toml"),
+        r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+alpha = "1"
+"#,
+    )
+    .unwrap();
+    let output = run_oxidate(project.path(), &args);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains(r#"--manifest-path 'team'\''s $project/Cargo.toml'"#),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn standalone_lockfile_requires_a_matching_manifest_before_applying_updates() {
+    let project = tempdir().unwrap();
+    fs::write(
+        project.path().join("Cargo.lock"),
+        r#"version = 4
+
+[[package]]
+name = "alpha"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#,
+    )
+    .unwrap();
+    let cache = write_cache(
+        project.path(),
+        &[("alpha", "1.5.0", 2, vec![("1.4.0", 80)])],
+    );
+    let output = run_suggest_fix(project.path(), &cache);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("--manifest-path Cargo.toml"), "{stdout}");
+    assert!(stderr.contains("matching Cargo.toml"), "{stderr}");
+}
+
+#[test]
+fn a_snapshot_cannot_suggest_an_update_to_the_active_lockfile() {
+    let project = copied_fixture();
+    let cache = mixed_cache(project.path(), "^1.5");
+    fs::copy(
+        project.path().join("Cargo.lock"),
+        project.path().join("snapshot.lock"),
+    )
+    .unwrap();
+    let output = run_oxidate(
+        project.path(),
+        &[
+            "snapshot.lock",
+            "--min-age-days",
+            "30",
+            "--suggest-fix",
+            "--format",
+            "json",
+            "--cache-path",
+            cache.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let suggestion = &json["suggestions"][0];
+    assert_eq!(suggestion["kind"], "unavailable");
+    assert!(
+        suggestion["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Cargo.lock")
+    );
+    assert!(suggestion.get("command").is_none());
 }
 
 #[test]
@@ -445,29 +535,62 @@ fn isolated_cargo(project: &Path, cargo_home: &Path) -> Command {
 }
 
 #[test]
-fn printed_source_qualified_command_updates_only_the_registry_package() {
+fn printed_command_updates_only_the_selected_workspace_and_registry_package() {
     let root = tempdir().unwrap();
     let registry = root.path().join("registry");
-    let project = root.path().join("project");
+    let parent = root.path().join("parent");
+    let project = parent.join("nested");
     let cargo_home = root.path().join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
     write_local_registry(&registry, "semver", "1.0.28");
     write_local_registry(&registry, "semver", "1.0.27");
-    write_crate_source(&project.join("vendor-semver"), "semver", "1.0.28");
-    fs::create_dir_all(project.join(".cargo")).unwrap();
-    fs::create_dir_all(project.join("src")).unwrap();
-    fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
-    fs::write(project.join(".cargo/config.toml"), format!("[source.local-vendor]\nlocal-registry = \"{}\"\n\n[source.crates-io]\nreplace-with = \"local-vendor\"\n", registry.display())).unwrap();
-    fs::write(project.join("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nsemver = \"1\"\nsemver-path = { package = \"semver\", path = \"vendor-semver\" }\n").unwrap();
-    let generated = isolated_cargo(&project, &cargo_home)
-        .args(["generate-lockfile", "--offline"])
-        .output()
+    fs::create_dir_all(parent.join(".cargo")).unwrap();
+    fs::write(
+        parent.join(".cargo/config.toml"),
+        format!(
+            r#"[source.local-vendor]
+local-registry = '{}'
+
+[source.crates-io]
+replace-with = "local-vendor"
+"#,
+            registry.display()
+        ),
+    )
+    .unwrap();
+
+    // Both workspaces accept exactly the same update. Only the nested lockfile
+    // should change when the printed command is run from the parent.
+    for dir in [&parent, &project] {
+        write_crate_source(&dir.join("vendor-semver"), "semver", "1.0.28");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            r#"[workspace]
+
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+semver = "1"
+semver-path = { package = "semver", path = "vendor-semver" }
+"#,
+        )
         .unwrap();
-    assert!(
-        generated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&generated.stderr)
-    );
+        let generated = isolated_cargo(dir, &cargo_home)
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+    }
+    let parent_before = fs::read(parent.join("Cargo.lock")).unwrap();
 
     // The abbreviated spec really is ambiguous in this fixture; otherwise the
     // printed source-qualified command below proves nothing.
@@ -499,7 +622,15 @@ fn printed_source_qualified_command_updates_only_the_registry_package() {
         &project,
         &[("semver", "1.0.28", 2, vec![("1.0.28", 2), ("1.0.27", 80)])],
     );
-    let output = run_suggest_fix(&project, &cache);
+    let args = [
+        "nested/Cargo.lock",
+        "--min-age-days",
+        "30",
+        "--suggest-fix",
+        "--cache-path",
+        cache.to_str().unwrap(),
+    ];
+    let output = run_oxidate(&parent, &args);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
@@ -510,12 +641,17 @@ fn printed_source_qualified_command_updates_only_the_registry_package() {
         .lines()
         .find(|line| line.trim_start().starts_with("cargo update "))
         .unwrap_or_else(|| panic!("a rendered cargo update command; stdout was:\n{stdout}"));
+    let json_output = run_oxidate(&parent, &[&args[..], &["--format", "json"]].concat());
+    assert_eq!(json_output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(json["suggestions"][0]["command"], command.trim());
+
     let args: Vec<_> = command.split_whitespace().skip(1).collect();
     assert!(
         args.iter().any(|arg| arg.contains('#')),
         "expected source-qualified package spec: {command}"
     );
-    let applied = isolated_cargo(&project, &cargo_home)
+    let applied = isolated_cargo(&parent, &cargo_home)
         .args(args)
         .arg("--offline")
         .output()
@@ -525,6 +661,7 @@ fn printed_source_qualified_command_updates_only_the_registry_package() {
         "{}",
         String::from_utf8_lossy(&applied.stderr)
     );
+    assert_eq!(fs::read(parent.join("Cargo.lock")).unwrap(), parent_before);
     assert_only_the_registry_package_was_downgraded(&project);
 }
 

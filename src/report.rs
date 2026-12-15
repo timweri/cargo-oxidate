@@ -106,6 +106,8 @@ pub struct RunReport {
     /// None when suggestions were not requested. Otherwise, this contains
     /// every investigation outcome and may be empty.
     pub suggestions: Option<Vec<Outcome>>,
+    /// Explicit manifest for updates outside the current project.
+    pub update_manifest: Option<PathBuf>,
     pub duration: Duration,
 }
 
@@ -119,6 +121,7 @@ impl RunReport {
             required_errors: Vec::new(),
             warnings: Vec::new(),
             suggestions: None,
+            update_manifest: None,
             duration: Duration::ZERO,
         }
     }
@@ -132,6 +135,7 @@ impl RunReport {
             required_errors: vec![Diagnostic::new("input", message.into())],
             warnings: Vec::new(),
             suggestions: None,
+            update_manifest: None,
             duration: Duration::ZERO,
         }
     }
@@ -249,12 +253,15 @@ pub fn print_report(report: &RunReport) {
     print_violations(&report.violations, &report.policy);
 
     if let Some(outcomes) = &report.suggestions {
-        print_suggestions(outcomes);
+        print_suggestions(outcomes, report.update_manifest.as_deref());
     }
 }
 
-fn print_suggestions(outcomes: &[Outcome]) {
-    let suggested: Vec<String> = outcomes.iter().filter_map(suggestion_line).collect();
+fn print_suggestions(outcomes: &[Outcome], manifest: Option<&Path>) {
+    let suggested: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| suggestion_line(o, manifest))
+        .collect();
     let others: Vec<String> = outcomes.iter().filter_map(other_outcome_line).collect();
 
     if !suggested.is_empty() {
@@ -280,7 +287,7 @@ fn print_suggestions(outcomes: &[Outcome]) {
     }
 }
 
-fn suggestion_line(outcome: &Outcome) -> Option<String> {
+fn suggestion_line(outcome: &Outcome, manifest: Option<&Path>) -> Option<String> {
     let OutcomeKind::Suggested {
         suggested_version,
         suggested_age_days,
@@ -297,7 +304,7 @@ fn suggestion_line(outcome: &Outcome) -> Option<String> {
             unverified_dependents.join(", ")
         )
     };
-    let command = update_command(outcome, suggested_version);
+    let command = update_command(outcome, suggested_version, manifest);
     // The detail goes on its own line so the command can be copied on its own.
     Some(format!(
         "  {command}\n      {suggested_version} is {suggested_age_days} days old{annotation}"
@@ -305,13 +312,32 @@ fn suggestion_line(outcome: &Outcome) -> Option<String> {
 }
 
 /// The `cargo update` command that applies a suggested downgrade.
-fn update_command(outcome: &Outcome, suggested_version: &str) -> String {
+fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&Path>) -> String {
     let Outcome {
         package_spec,
         locked_version,
         ..
     } = outcome;
-    format!("cargo update -p {package_spec}@{locked_version} --precise {suggested_version}")
+    let mut command =
+        format!("cargo update -p {package_spec}@{locked_version} --precise {suggested_version}");
+    if let Some(path) = manifest {
+        let path = path.to_string_lossy();
+        command.push_str(" --manifest-path ");
+        if path.starts_with('-') {
+            command.push_str("./");
+        }
+        if path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        {
+            command.push_str(&path);
+        } else {
+            // A single quote ends a POSIX shell literal. Escape it outside
+            // the literal, then reopen it for the rest of the path.
+            command.push_str(&format!("'{}'", path.replace('\'', "'\\''")));
+        }
+    }
+    command
 }
 
 pub fn unavailable_message(outcome: &Outcome, reason: &str) -> String {

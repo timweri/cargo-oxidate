@@ -132,7 +132,7 @@ fn ignores_violations_that_are_not_too_new() {
         std::slice::from_ref(&too_old),
         &[],
         &[],
-        Path::new("/work"),
+        Path::new("/work/Cargo.lock"),
         &age_policy(None),
         false,
         now(),
@@ -175,7 +175,7 @@ fn a_bad_violation_does_not_abort_the_others() {
         &violations,
         &packages,
         &[],
-        Path::new("/work"),
+        Path::new("/work/Cargo.lock"),
         &age_policy(None),
         false,
         now(),
@@ -566,6 +566,33 @@ fn a_missing_versions_listing_makes_the_suggestion_unavailable() {
     assert_eq!(warning.package.as_deref(), Some("serde"));
     assert_eq!(warning.version.as_deref(), Some("1.5.0"));
     assert!(warning.message.contains("404"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unprintable_paths_do_not_produce_lossy_or_multiline_update_commands() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    for lockfile in [
+        Path::new(OsStr::from_bytes(b"/work/\xff/Cargo.lock")),
+        Path::new("/work/new\nline/Cargo.lock"),
+    ] {
+        let outcomes = generate_suggestions(
+            &mut fast_client(FakeTransport::default(), None),
+            &[too_new("serde", "1.5.0")],
+            &[pkg("serde", "1.5.0", &[])],
+            &[],
+            lockfile,
+            &age_policy(None),
+            false,
+            now(),
+            &mut |_| {},
+        );
+        assert!(
+            matches!(&outcomes[0].kind, OutcomeKind::Unavailable { reason } if reason.contains("path"))
+        );
+    }
 }
 
 #[test]

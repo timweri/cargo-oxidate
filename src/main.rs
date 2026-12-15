@@ -346,6 +346,17 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         .any(|violation| matches!(violation.kind, report::ViolationKind::TooNew(_)));
     if cli.suggest_fix && has_too_new {
         let lockfile_dir = loaded_lockfile.path.parent().unwrap_or(&working_dir);
+        let manifest = lockfile_dir.join("Cargo.toml");
+        // An explicit path also stops Cargo walking up to an unrelated parent
+        // workspace when the checked lockfile has no adjacent manifest.
+        if lockfile_dir != working_dir || !manifest.is_file() {
+            report.update_manifest = Some(
+                manifest
+                    .strip_prefix(&working_dir)
+                    .unwrap_or(&manifest)
+                    .to_owned(),
+            );
+        }
 
         let (direct_requirements, manifest_warnings) =
             manifest::load_direct_requirements(lockfile_dir);
@@ -369,7 +380,7 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
             &report.violations,
             &packages,
             &direct_requirements,
-            lockfile_dir,
+            &loaded_lockfile.path,
             &freshness_policy,
             cli.include_prerelease,
             now,

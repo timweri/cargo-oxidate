@@ -489,10 +489,20 @@ fn package_spec_of(package: &Package, index: &NameVersionIndex) -> String {
 fn find_candidates<T: Transport>(
     client: &mut CratesIoClient<T>,
     violation: &Violation,
+    lockfile: &Path,
     policy: &FreshnessPolicy,
     now: DateTime<Utc>,
     allow_prerelease: bool,
 ) -> Result<Vec<(Version, i64)>, String> {
+    if !lockfile.ends_with("Cargo.lock") {
+        return Err("Cargo updates Cargo.lock. Check the project's active Cargo.lock to get an update command.".into());
+    }
+    if lockfile
+        .to_str()
+        .is_none_or(|path| path.chars().any(char::is_control))
+    {
+        return Err("The project path cannot be represented safely in an update command.".into());
+    }
     let locked =
         Version::parse(&violation.version).map_err(|_| "Locked version is not valid SemVer")?;
     let versions = client
@@ -514,7 +524,7 @@ pub fn generate_suggestions<T: Transport>(
     violations: &[Violation],
     all_packages: &[Package],
     direct_requirements: &[DirectRequirement],
-    working_dir: &Path,
+    lockfile: &Path,
     policy: &FreshnessPolicy,
     allow_prerelease: bool,
     now: DateTime<Utc>,
@@ -525,6 +535,7 @@ pub fn generate_suggestions<T: Transport>(
         .filter(|v| matches!(v.kind, ViolationKind::TooNew(_)))
         .collect();
 
+    let working_dir = lockfile.parent().unwrap_or(Path::new("."));
     let (dependents_index, name_version_index) = build_indexes(all_packages);
 
     let mut outcomes = Vec::with_capacity(too_new.len());
@@ -554,7 +565,8 @@ pub fn generate_suggestions<T: Transport>(
             same_name_version.len() > 1,
         );
 
-        let kind = match find_candidates(client, violation, policy, now, allow_prerelease) {
+        let kind = match find_candidates(client, violation, lockfile, policy, now, allow_prerelease)
+        {
             Err(reason) => OutcomeKind::Unavailable { reason },
             Ok(candidates) => walk(&candidates, || {
                 gather_constraints(
