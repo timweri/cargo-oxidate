@@ -1,8 +1,5 @@
-use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,11 +15,9 @@ struct VersionInfo {
     created_at: DateTime<Utc>,
 }
 
-/// One version's record from the crates.io sparse index: its own version
-/// string, whether it's yanked, and the requirements it places on its own
-/// dependencies (used to check whether a candidate downgrade would still
-/// satisfy a dependent).
-#[derive(Deserialize, Serialize, Clone)]
+/// One version's record from the crates.io sparse index: its version, publish
+/// date, whether it's yanked, and the requirements it places on its dependencies.
+#[derive(Deserialize, Serialize)]
 pub struct IndexRecord {
     pub vers: String,
     #[serde(default)]
@@ -32,21 +27,15 @@ pub struct IndexRecord {
     pub pubtime: Option<DateTime<Utc>>,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize)]
 pub struct IndexDep {
     pub name: String,
     pub req: String,
-    #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
     pub optional: Option<bool>,
     /// The original crate name, present when `name` is a rename alias.
-    #[serde(default)]
     pub package: Option<String>,
     /// The alternate registry this dependency is resolved from, if any.
-    #[serde(default)]
     pub registry: Option<String>,
 }
 
@@ -87,8 +76,6 @@ impl std::fmt::Display for FetchError {
     }
 }
 
-impl std::error::Error for FetchError {}
-
 /// A raw HTTP response: a status code and a body, with no interpretation of
 /// either.
 pub struct HttpResponse {
@@ -96,25 +83,13 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-/// A transport-level failure: the request never produced an HTTP response
-/// (timeout, connection refused, TLS error, ...).
-#[derive(Debug)]
-pub struct TransportError(pub String);
-
-impl std::fmt::Display for TransportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for TransportError {}
-
 /// The only part of the crates.io client that is generic: issuing a GET
 /// request. Retry, status classification, and caching are all built on top
 /// of this trait, so tests can drive them by implementing it instead of
-/// hitting the network.
+/// hitting the network. `Err` means no complete response arrived (timeout,
+/// connection refused, TLS error, ...).
 pub trait Transport {
-    fn get(&self, url: &str) -> Result<HttpResponse, TransportError>;
+    fn get(&self, url: &str) -> Result<HttpResponse, String>;
 }
 
 /// The largest index files pass ureq's default of 10 MB.
@@ -143,12 +118,8 @@ impl UreqTransport {
 }
 
 impl Transport for UreqTransport {
-    fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
-        let mut response = self
-            .agent
-            .get(url)
-            .call()
-            .map_err(|e| TransportError(e.to_string()))?;
+    fn get(&self, url: &str) -> Result<HttpResponse, String> {
+        let mut response = self.agent.get(url).call().map_err(|e| e.to_string())?;
 
         let status = response.status().as_u16();
         let body = response
@@ -156,7 +127,7 @@ impl Transport for UreqTransport {
             .with_config()
             .limit(MAX_BODY_BYTES)
             .read_to_vec()
-            .map_err(|e| TransportError(e.to_string()))?;
+            .map_err(|e| e.to_string())?;
 
         Ok(HttpResponse { status, body })
     }
@@ -165,7 +136,7 @@ impl Transport for UreqTransport {
 /// Retry and pacing timing, fixed at construction. Tests build one with
 /// zeroed delays so the suite doesn't sleep; production uses `Default`.
 pub(crate) struct RetryPolicy {
-    pub(crate) retry_count: NonZeroU32,
+    pub(crate) attempts: u32,
     pub(crate) retry_delay: Duration,
     pub(crate) pacing_delay: Duration,
 }
@@ -173,7 +144,7 @@ pub(crate) struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            retry_count: NonZeroU32::new(3).unwrap(),
+            attempts: 3,
             // crates.io asks for at most one API request per second.
             retry_delay: Duration::from_secs(1),
             pacing_delay: Duration::from_secs(1),
@@ -228,39 +199,28 @@ impl<T: Transport> CratesIoClient<T> {
         self.cache.save().err()
     }
 
-    /// Sleeps for the inter-request rate limit window. Called only from the
-    /// fetch methods' cache-miss path, so a cache hit never pays it.
-    fn pace(&self) {
-        std::thread::sleep(self.retry_policy.pacing_delay);
-    }
-
-    /// Issues a GET, classifies HTTP errors, and parses JSON.
+    /// Issues a GET up to `attempts` times, sleeping `retry_delay` between
+    /// transient failures. Returns `Ok(None)` on HTTP 404.
     ///
-    /// Each endpoint decides how to interpret a 404 (`Ok(None)`).
-    ///
-    /// `subject` is the trailing fragment used in every error message
-    /// (`"Network error {subject}: …"`, `"Rate limited {subject}"`, …,
-    /// `"Failed to parse response {subject}: …"`).
-    fn fetch_json<D: DeserializeOwned>(
+    /// `subject` is the trailing fragment of every error message
+    /// (`"Network error {subject}: …"`, `"Rate limited {subject}"`, …).
+    fn fetch_body(
         &self,
         url: &str,
         subject: &str,
-    ) -> Result<Option<D>, FetchError> {
-        let Some(body) = self.fetch_body(url, subject)? else {
-            return Ok(None);
-        };
-
-        serde_json::from_slice(&body)
-            .map(Some)
-            .map_err(|e| FetchError::Permanent(format!("Failed to parse response {subject}: {e}")))
+        attempts: u32,
+    ) -> Result<Option<Vec<u8>>, FetchError> {
+        for _ in 1..attempts {
+            match self.fetch_body_once(url, subject) {
+                Err(FetchError::Retryable(_)) => std::thread::sleep(self.retry_policy.retry_delay),
+                result => return result,
+            }
+        }
+        // The final attempt runs outside the loop so its error is returned as is.
+        self.fetch_body_once(url, subject)
     }
 
-    /// Issues a GET and classifies HTTP errors, without interpreting the
-    /// body. Used by `fetch_json` and by the index fetch, whose body is
-    /// newline-delimited JSON rather than a single document.
-    ///
-    /// Returns `Ok(None)` on HTTP 404, same as `fetch_json`.
-    fn fetch_body(&self, url: &str, subject: &str) -> Result<Option<Vec<u8>>, FetchError> {
+    fn fetch_body_once(&self, url: &str, subject: &str) -> Result<Option<Vec<u8>>, FetchError> {
         let response = self
             .transport
             .get(url)
@@ -279,34 +239,6 @@ impl<T: Transport> CratesIoClient<T> {
         }
     }
 
-    /// Runs `op` up to `retry_count` times, sleeping `retry_delay` between
-    /// transient failures. `Permanent` errors short-circuit immediately.
-    fn with_retry<R>(
-        &mut self,
-        mut op: impl FnMut(&mut Self) -> Result<R, FetchError>,
-    ) -> Result<R, FetchError> {
-        for _ in 1..self.retry_policy.retry_count.get() {
-            match op(self) {
-                Ok(result) => return Ok(result),
-                Err(error @ FetchError::Permanent(_)) => return Err(error),
-                Err(FetchError::Retryable(_)) => std::thread::sleep(self.retry_policy.retry_delay),
-            }
-        }
-        // The final attempt runs outside the loop so its error is returned as is.
-        op(self)
-    }
-
-    fn fetch_publish_date_uncached(
-        &self,
-        name: &str,
-        version: &str,
-    ) -> Result<Option<DateTime<Utc>>, FetchError> {
-        let url = format!("https://crates.io/api/v1/crates/{name}/{version}");
-        let subject = format!("for {name}@{version}");
-        let data: Option<CrateVersionResponse> = self.fetch_json(&url, &subject)?;
-        Ok(data.map(|d| d.version.created_at))
-    }
-
     pub fn fetch_publish_date(
         &mut self,
         name: &str,
@@ -317,8 +249,9 @@ impl<T: Transport> CratesIoClient<T> {
         }
 
         // The index has no rate limit. The slower API has the last word when
-        // the index fails, lags behind or has no date for this version.
-        if let Ok(records) = self.fetch_live_index(name, false)
+        // the index fails, lags behind or has no date for this version, so
+        // one index attempt is enough.
+        if let Ok(records) = self.fetch_live_index(name, 1)
             && let Some(record) = find_record(&records, version)
             && let Some(date) = record.pubtime
         {
@@ -326,45 +259,39 @@ impl<T: Transport> CratesIoClient<T> {
             return Ok(Some(date));
         }
 
-        let result = self.with_retry(|client| {
-            let result = client.fetch_publish_date_uncached(name, version)?;
-            if let Some(date) = result {
-                client.cache.set_publish_date(name, version, date);
-            }
-            Ok(result)
-        });
-        self.pace();
-        result
+        let url = format!("https://crates.io/api/v1/crates/{name}/{version}");
+        let subject = format!("for {name}@{version}");
+        let body = self.fetch_body(&url, &subject, self.retry_policy.attempts);
+        std::thread::sleep(self.retry_policy.pacing_delay);
+        let Some(body) = body? else { return Ok(None) };
+        let data: CrateVersionResponse = serde_json::from_slice(&body).map_err(|e| {
+            FetchError::Permanent(format!("Failed to parse response {subject}: {e}"))
+        })?;
+        let date = data.version.created_at;
+        self.cache.set_publish_date(name, version, date);
+        Ok(Some(date))
     }
 
-    /// Skips an index that keeps failing: one that hangs would cost every
-    /// crate a full timeout.
+    /// Gives up on an index that keeps failing: one that hangs would cost
+    /// every crate a full timeout.
     fn fetch_live_index(
         &mut self,
         name: &str,
-        retry: bool,
+        attempts: u32,
     ) -> Result<Vec<IndexRecord>, FetchError> {
         if self.index_failures >= MAX_INDEX_FAILURES {
             return Err(FetchError::Permanent(
                 "The crates.io index is not responding".to_string(),
             ));
         }
-        let records = if retry {
-            self.with_retry(|client| client.fetch_index_record_uncached(name))
-        } else {
-            self.fetch_index_record_uncached(name)
-        };
-        self.index_failures = match records {
+        let url = format!("https://index.crates.io/{}", sparse_index_path(name));
+        let subject = format!("fetching index record for {name}");
+        let body = self.fetch_body(&url, &subject, attempts);
+        self.index_failures = match body {
             Err(FetchError::Retryable(_)) => self.index_failures + 1,
             _ => 0,
         };
-        records
-    }
-
-    fn fetch_index_record_uncached(&self, name: &str) -> Result<Vec<IndexRecord>, FetchError> {
-        let url = format!("https://index.crates.io/{}", sparse_index_path(name));
-        let subject = format!("fetching index record for {name}");
-        let Some(body) = self.fetch_body(&url, &subject)? else {
+        let Some(body) = body? else {
             return Ok(vec![]);
         };
         let text = String::from_utf8_lossy(&body);
@@ -373,7 +300,7 @@ impl<T: Transport> CratesIoClient<T> {
             .filter(|line| !line.trim().is_empty())
             .map(|line| {
                 serde_json::from_str(line).map_err(|e| {
-                    FetchError::Permanent(format!("Failed to parse index record {subject}: {e}"))
+                    FetchError::Permanent(format!("Failed to parse index record for {name}: {e}"))
                 })
             })
             .collect()
@@ -394,7 +321,7 @@ impl<T: Transport> CratesIoClient<T> {
                 entry.fetched_this_run || find_record(&entry.records, needed_version).is_some()
             });
         if !usable {
-            let records = self.fetch_live_index(name, true)?;
+            let records = self.fetch_live_index(name, self.retry_policy.attempts)?;
             self.cache.set_index_records(name, records);
         }
         Ok(self.cache.index_records(name))
@@ -414,12 +341,11 @@ fn find_record<'a>(records: &'a [IndexRecord], version: &str) -> Option<&'a Inde
     records.iter().find(|r| r.vers == version)
 }
 
-/// Test-only fake `Transport` and URL helpers, shared by this module's own
-/// tests and by the suggest-flow tests in `suggest.rs` (which previously
-/// maintained a second, divergent copy of the same fake).
+/// Test-only fake `Transport` and URL helpers, also used by the suggest-flow
+/// tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{HttpResponse, Transport, TransportError};
+    use super::{HttpResponse, Transport};
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
     use std::time::Instant;
@@ -454,7 +380,7 @@ pub(crate) mod test_support {
     }
 
     impl Transport for FakeTransport {
-        fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+        fn get(&self, url: &str) -> Result<HttpResponse, String> {
             self.calls.borrow_mut().push(Instant::now());
 
             let mut responses = self.responses.borrow_mut();
@@ -472,7 +398,7 @@ pub(crate) mod test_support {
                     status,
                     body: body.as_bytes().to_vec(),
                 }),
-                ScriptedResponse::Error => Err(TransportError("connection timed out".to_string())),
+                ScriptedResponse::Error => Err("connection timed out".to_string()),
             }
         }
     }
@@ -498,9 +424,9 @@ pub(crate) mod test_support {
     }
 
     /// Retry and pacing delays zeroed out, so the test suite doesn't sleep.
-    pub(crate) fn instant_policy(retry_count: u32) -> super::RetryPolicy {
+    pub(crate) fn instant_policy(attempts: u32) -> super::RetryPolicy {
         super::RetryPolicy {
-            retry_count: super::NonZeroU32::new(retry_count).unwrap(),
+            attempts,
             retry_delay: super::Duration::ZERO,
             pacing_delay: super::Duration::ZERO,
         }
@@ -528,6 +454,14 @@ mod tests {
 
     fn fast_client(transport: FakeTransport) -> CratesIoClient<FakeTransport> {
         CratesIoClient::with_transport(transport, None, 24, instant_policy(3))
+    }
+
+    #[test]
+    fn production_transport_returns_error_statuses_and_applies_the_timeout() {
+        let transport = UreqTransport::new(7);
+        let config = transport.agent.config();
+        assert!(!config.http_status_as_error());
+        assert_eq!(config.timeouts().global, Some(Duration::from_secs(7)));
     }
 
     #[test]
@@ -688,6 +622,7 @@ mod tests {
             let mut client = fast_client(transport);
             let date = client.fetch_publish_date("serde", "1.0.0").unwrap();
             assert_eq!(date, Some("2020-01-01T00:00:00Z".parse().unwrap()));
+            assert_eq!(client.transport.call_count(), 2);
         }
     }
 
@@ -703,24 +638,31 @@ mod tests {
     }
 
     #[test]
-    fn gives_up_after_retry_count_attempts() {
-        for retry_count in [1, 3] {
+    fn gives_up_after_the_configured_attempts() {
+        for attempts in [1, 3] {
             let url = version_url("serde", "1.0.0");
             let transport = api_only_transport();
-            for _ in 0..retry_count {
+            for _ in 0..attempts {
                 transport.push(&url, ScriptedResponse::Http(503, String::new()));
             }
 
             let mut client =
-                CratesIoClient::with_transport(transport, None, 24, instant_policy(retry_count));
+                CratesIoClient::with_transport(transport, None, 24, instant_policy(attempts));
             let result = client.fetch_publish_date("serde", "1.0.0");
             assert!(matches!(result, Err(FetchError::Retryable(_))));
-            assert_eq!(client.transport.call_count(), retry_count as usize + 1);
+            assert_eq!(client.transport.call_count(), attempts as usize + 1);
         }
     }
 
     #[test]
     fn default_policy_spaces_uncached_api_requests_by_at_least_one_second() {
+        let default = RetryPolicy::default();
+        assert!(default.retry_delay >= Duration::from_secs(1));
+        assert!(default.pacing_delay >= Duration::from_secs(1));
+
+        // A shorter delay shows that the client applies it, without slowing the suite.
+        let mut policy = instant_policy(1);
+        policy.pacing_delay = Duration::from_millis(10);
         let transport = api_only_transport();
         transport.push(
             &version_url("serde", "1.0.0"),
@@ -730,14 +672,13 @@ mod tests {
             &version_url("serde", "1.0.1"),
             ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
         );
-        let mut client =
-            CratesIoClient::with_transport(transport, None, 24, RetryPolicy::default());
+        let mut client = CratesIoClient::with_transport(transport, None, 24, policy);
 
         client.fetch_publish_date("serde", "1.0.0").unwrap();
         client.fetch_publish_date("serde", "1.0.1").unwrap();
 
         let calls = client.transport.calls.borrow();
-        assert!(calls[3].duration_since(calls[1]) >= Duration::from_secs(1));
+        assert!(calls[3].duration_since(calls[1]) >= Duration::from_millis(10));
     }
 
     #[test]
