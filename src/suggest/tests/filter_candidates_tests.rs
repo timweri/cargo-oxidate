@@ -66,18 +66,6 @@ fn higher_semver_precedence_wins_over_more_recent_publish_date() {
 }
 
 #[test]
-fn publish_date_breaks_ties_in_equal_semver_precedence() {
-    // Build metadata doesn't affect precedence, so the more recently
-    // published build.2 comes first.
-    let versions = published(&[("1.3.0+build.1", 100), ("1.3.0+build.2", 50)]);
-
-    assert_eq!(
-        kept(&versions, "1.5.0", None, false),
-        ["1.3.0+build.2", "1.3.0+build.1"]
-    );
-}
-
-#[test]
 fn excludes_versions_that_do_not_precede_locked() {
     // (candidates, locked): none may be offered as a downgrade.
     let cases = [

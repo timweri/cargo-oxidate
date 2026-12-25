@@ -92,7 +92,7 @@ fn suggestions(
             allow_prerelease: false,
             now: now(),
         },
-        &mut |_| {},
+        &mut |_, _, _| {},
     )
 }
 
