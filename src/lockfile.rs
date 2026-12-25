@@ -282,9 +282,7 @@ source = "registry+https://example.com/index"
             edge("crates-dep").source,
             find(&packages, "crates-dep").source
         );
-        // A git edge's source drops the commit hash that the target package's
-        // own source keeps (`normalize_git_source_for_dependency`).
-        assert!(edge("git-dep").source.is_some());
+        assert_eq!(edge("git-dep").source, find(&packages, "git-dep").source);
         assert_eq!(edge("alt-dep").source, find(&packages, "alt-dep").source);
         assert_eq!(edge("path-dep").source, None);
         assert_eq!(edge("missing-dep").source, None);

@@ -2,7 +2,7 @@
 name = "cargo-oxidate"
 version = "0.3.1"
 edition = "2024"
-description = "Check Cargo dependency for packages that are too new or too old"
+description = "Check Cargo dependencies for packages that are too new or too old"
 license = "MIT"
 authors = ["Thanh Nguyen (timweri)", "Mitchell Grenier (obelisk)"]
 repository = "https://github.com/timweri/cargo-oxidate"
@@ -16,23 +16,18 @@ exclude = [
 ]
 
 [dependencies]
-cargo-lock = "10"
+cargo-lock = "11"
 clap = { version = "4", features = ["derive", "env"] }
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
 # 3.6 adds a C library.
-ureq = { version = "~3.5", features = ["rustls", "json", "socks-proxy"] }
+ureq = { version = "~3.5", features = ["socks-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 semver = "1.0.28"
 glob = "0.3.4"
 cargo_toml = "1.0.1"
-tempfile = "3"
-
-[dev-dependencies]
-flate2 = "1.1.10"
-sha2 = "0.11.0"
-tar = "0.4.46"
+tempfile = { version = "3", default-features = false }
 
 # Optimize for small binary size - reduces CI cache/download time
 [profile.release]
