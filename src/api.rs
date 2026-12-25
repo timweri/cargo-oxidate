@@ -75,7 +75,7 @@ pub fn sparse_index_path(name: &str) -> String {
 pub enum FetchError {
     /// Retryable: network timeout, connection error, 429, 5xx
     Retryable(String),
-    /// Permanent: non-retryable client errors, missing version listings, parse errors
+    /// Permanent: non-retryable client errors, parse errors
     Permanent(String),
 }
 
@@ -181,7 +181,7 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Index failures in a row after which only the API is asked for dates.
+/// Crates in a row the index may fail for before the rest of the run skips it.
 const MAX_INDEX_FAILURES: u32 = 3;
 
 pub struct CratesIoClient<T: Transport = UreqTransport> {
@@ -318,20 +318,12 @@ impl<T: Transport> CratesIoClient<T> {
 
         // The index has no rate limit. The slower API has the last word when
         // the index fails, lags behind or has no date for this version.
-        if self.index_failures < MAX_INDEX_FAILURES {
-            let records = self.fetch_index_record_uncached(name);
-            // An index that hangs would cost every package a full timeout.
-            self.index_failures = match records {
-                Err(FetchError::Retryable(_)) => self.index_failures + 1,
-                _ => 0,
-            };
-            if let Ok(records) = records
-                && let Some(record) = records.iter().find(|r| r.vers == version)
-                && let Some(date) = record.pubtime
-            {
-                self.cache.set_publish_date(name, version, date);
-                return Ok(Some(date));
-            }
+        if let Ok(records) = self.fetch_live_index(name, false)
+            && let Some(record) = find_record(&records, version)
+            && let Some(date) = record.pubtime
+        {
+            self.cache.set_publish_date(name, version, date);
+            return Ok(Some(date));
         }
 
         let result = self.with_retry(|client| {
@@ -343,6 +335,30 @@ impl<T: Transport> CratesIoClient<T> {
         });
         self.pace();
         result
+    }
+
+    /// Skips an index that keeps failing: one that hangs would cost every
+    /// crate a full timeout.
+    fn fetch_live_index(
+        &mut self,
+        name: &str,
+        retry: bool,
+    ) -> Result<Vec<IndexRecord>, FetchError> {
+        if self.index_failures >= MAX_INDEX_FAILURES {
+            return Err(FetchError::Permanent(
+                "The crates.io index is not responding".to_string(),
+            ));
+        }
+        let records = if retry {
+            self.with_retry(|client| client.fetch_index_record_uncached(name))
+        } else {
+            self.fetch_index_record_uncached(name)
+        };
+        self.index_failures = match records {
+            Err(FetchError::Retryable(_)) => self.index_failures + 1,
+            _ => 0,
+        };
+        records
     }
 
     fn fetch_index_record_uncached(&self, name: &str) -> Result<Vec<IndexRecord>, FetchError> {
@@ -378,7 +394,7 @@ impl<T: Transport> CratesIoClient<T> {
                 entry.fetched_this_run || find_record(&entry.records, needed_version).is_some()
             });
         if !usable {
-            let records = self.with_retry(|client| client.fetch_index_record_uncached(name))?;
+            let records = self.fetch_live_index(name, true)?;
             self.cache.set_index_records(name, records);
         }
         Ok(self.cache.index_records(name))
@@ -626,6 +642,7 @@ mod tests {
         for name in names {
             assert!(client.fetch_publish_date(name, "1.0.0").unwrap().is_some());
         }
+        assert!(client.fetch_index_records("h", "1.0.0").is_err());
         assert_eq!(client.transport.call_count(), 6 + 7);
     }
 
