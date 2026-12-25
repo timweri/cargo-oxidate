@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use semver::{Version, VersionReq};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What places a requirement: a locked package or a manifest. The blocker's
 /// own name is carried beside it, so the two kinds cannot be confused.
@@ -455,11 +455,16 @@ fn registry_dependent_constraints<T: Transport>(
     }
 }
 
+/// `path` relative to `working_dir`, with `..` for a crate outside it.
 fn manifest_label(path: &Path, working_dir: &Path) -> String {
-    path.strip_prefix(working_dir)
-        .unwrap_or(path)
-        .display()
-        .to_string()
+    let mut up = PathBuf::new();
+    for dir in working_dir.ancestors() {
+        if let Ok(rest) = path.strip_prefix(dir) {
+            return up.join(rest).display().to_string();
+        }
+        up.push("..");
+    }
+    path.display().to_string()
 }
 
 /// Uses a source-qualified pkgid when a shared name and version is ambiguous.

@@ -1,6 +1,6 @@
 use cargo_toml::{Dependency, DepsSet, Manifest};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// A manifest registry identity; aliases are not lockfile source URLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,16 +118,15 @@ fn uses_parent_workspace(dir: &Path, manifest: &Manifest) -> bool {
     false
 }
 
-/// Collect registry requirements from the root, members and one level of
-/// path dependencies. Only members contribute dev dependencies.
+/// Collect registry requirements from the root, members and their path
+/// dependencies. Only members contribute dev dependencies.
 fn load_direct_requirements(
     lockfile_dir: &Path,
     root_path: PathBuf,
     mut root: Manifest,
     warnings: &mut Vec<String>,
 ) -> Vec<DirectRequirement> {
-    let canonical_root_dir = canonical_or(lockfile_dir);
-    let mut seen = HashSet::from([canonical_root_dir.clone()]);
+    let mut seen = HashSet::from([canonical_or(lockfile_dir)]);
     let workspace = root.workspace.take();
     let mut manifests = Vec::new();
     if let Some(ws) = &workspace {
@@ -144,27 +143,31 @@ fn load_direct_requirements(
     }
     manifests.push((root_path, root, true));
 
-    // Follow one level; only in-tree, non-excluded dependencies are members.
-    let mut followed = Vec::new();
-    for (path, manifest, _) in &manifests {
+    // Path dependencies of members are members too when in-tree and not excluded.
+    let mut next = 0;
+    while let Some((path, manifest, parent_is_member)) = manifests.get(next) {
+        next += 1;
+        let parent_is_member = *parent_is_member;
         let base_dir = path.parent().unwrap_or(lockfile_dir);
-        for dep_dir in path_dependency_dirs(base_dir, manifest) {
-            let canonical_dep_dir = canonical_or(&dep_dir);
-            if !seen.insert(canonical_dep_dir.clone()) {
+        for dep_dir in path_dependency_dirs(base_dir, manifest, parent_is_member) {
+            if !seen.insert(canonical_or(&dep_dir)) {
                 continue;
             }
             let dep_path = dep_dir.join("Cargo.toml");
-            let is_member = workspace.as_ref().is_some_and(|ws| {
-                canonical_dep_dir.starts_with(&canonical_root_dir)
-                    && !is_excluded(&canonical_root_dir, &canonical_dep_dir, ws)
-            });
+            let is_member = parent_is_member
+                && workspace.as_ref().is_some_and(|ws| {
+                    dep_dir.starts_with(lockfile_dir) && !is_excluded(lockfile_dir, &dep_dir, ws)
+                });
             match load_manifest(&dep_path) {
-                Ok(m) => followed.push((dep_path, m, is_member)),
+                // Visit members first, so that a crate shared with a non-member counts as one.
+                Ok(m) if is_member => manifests.insert(next, (dep_path, m, true)),
+                Ok(m) => manifests.push((dep_path, m, false)),
+                // Cargo never loads an optional dependency that a non-member leaves disabled.
+                Err(_) if !parent_is_member && !dep_path.exists() => {}
                 Err(e) => warnings.push(e),
             }
         }
     }
-    manifests.extend(followed);
 
     let mut requirements = Vec::new();
     for (path, manifest, is_member) in &manifests {
@@ -224,15 +227,28 @@ fn is_excluded(root_dir: &Path, dir: &Path, workspace: &cargo_toml::Workspace) -
     under(&workspace.exclude) && !under(&workspace.members)
 }
 
-/// Directories of every path dependency declared in `manifest`'s normal,
-/// dev, build, or target-specific dependency tables.
-fn path_dependency_dirs(base_dir: &Path, manifest: &Manifest) -> Vec<PathBuf> {
-    all_dep_sets(manifest, true)
+/// Directories of the path dependencies declared in `manifest`.
+fn path_dependency_dirs(base_dir: &Path, manifest: &Manifest, include_dev: bool) -> Vec<PathBuf> {
+    all_dep_sets(manifest, include_dev)
         .into_iter()
         .flat_map(|deps| deps.values())
         .filter_map(|dep| dep.detail()?.path.as_ref())
-        .map(|rel_path| base_dir.join(rel_path))
+        .map(|rel_path| normalize(&base_dir.join(rel_path)))
         .collect()
+}
+
+/// Resolves `..` without following symlinks, as Cargo does. Otherwise the search for
+/// a dependency's workspace would pass through the directory that `..` leaves.
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(part);
+        }
+    }
+    normalized
 }
 
 fn all_dep_sets(manifest: &Manifest, include_dev: bool) -> Vec<&DepsSet> {
@@ -611,151 +627,144 @@ by_sparse_index = { package = "libc", version = "0.2", registry-index = "sparse+
     }
 
     #[test]
-    fn path_dependency_is_followed_one_level_without_its_dev_dependencies() {
-        let reqs = load_ok(&[
+    fn only_a_path_dependency_that_is_a_member_contributes_dev_dependencies() {
+        // Like Cargo, treat a path dependency as a workspace member only if it
+        // is inside the workspace directory and not excluded.
+        // Dependencies of the helper's own path dependencies count as well.
+        let helper = package(
+            "helper",
+            r#"
+helper-dep = "1"
+inner = { path = "inner" }
+
+[dev-dependencies]
+helper-dev = "1"
+dev-inner = { path = "dev-inner" }"#,
+        );
+        for (case, workspace, path, expected) in [
             (
+                "member",
+                "[workspace]",
+                "helper",
+                &[
+                    "dev-inner-dep",
+                    "helper-dep",
+                    "helper-dev",
+                    "inner-dep",
+                    "root-dev",
+                ][..],
+            ),
+            (
+                "no workspace",
+                "",
+                "helper",
+                &["helper-dep", "inner-dep", "root-dev"],
+            ),
+            (
+                "excluded",
+                "[workspace]\nexclude = [\"helper\"]",
+                "helper",
+                &["helper-dep", "inner-dep", "root-dev"],
+            ),
+            (
+                "outside",
+                "[workspace]",
+                "../helper",
+                &["helper-dep", "inner-dep", "root-dev"],
+            ),
+        ] {
+            let deps =
+                format!("helper = {{ path = \"{path}\" }}\n[dev-dependencies]\nroot-dev = \"1\"");
+            let dir = tempdir().unwrap();
+            let root = dir.path().join("root");
+            write(
+                &root,
                 "Cargo.toml",
-                r#"
-[package]
-name = "root"
-version = "0.1.0"
+                &format!("{workspace}\n{}", package("root", &deps)),
+            );
+            let helper_dir = root.join(path);
+            write(&helper_dir, "Cargo.toml", &helper);
+            for name in ["inner", "dev-inner"] {
+                write(
+                    &helper_dir,
+                    &format!("{name}/Cargo.toml"),
+                    &package(name, &format!("{name}-dep = \"1\"")),
+                );
+            }
 
-[dependencies]
-helper = { path = "helper" }
+            let (reqs, warnings) = load_from(&root);
 
-[dev-dependencies]
-baz = "3"
-"#,
-            ),
-            (
-                "helper/Cargo.toml",
-                r#"
-[package]
-name = "helper"
-version = "0.1.0"
-
-[dependencies]
-foo = "1"
-
-[dev-dependencies]
-bar = "2"
-"#,
-            ),
-        ]);
-
-        // helper is not a workspace member, so Cargo ignores its
-        // dev-dependencies; the root's are collected. The path dependency
-        // itself is not registry-versioned.
-        assert_eq!(crate_names(&reqs), ["baz", "foo"]);
+            assert!(warnings.is_empty(), "{case}: {warnings:?}");
+            assert_eq!(crate_names(&reqs), expected, "{case}");
+        }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn in_tree_path_dependency_of_workspace_is_a_member() {
-        let reqs = load_ok(&[
-            (
-                "Cargo.toml",
-                r#"
-[workspace]
-members = []
-
-[package]
-name = "root"
-version = "0.1.0"
-
-[dependencies]
-helper = { path = "helper" }
-"#,
-            ),
-            (
-                "helper/Cargo.toml",
-                r#"
-[package]
-name = "helper"
-version = "0.1.0"
-
-[dev-dependencies]
-foo = "=1.9.0"
-"#,
-            ),
-        ]);
-
-        let foo = find(&reqs, "foo");
-        assert_eq!(foo.req, semver::VersionReq::parse("=1.9.0").unwrap());
-        assert_eq!(foo.declaring_package, "helper");
-    }
-
-    #[test]
-    fn excluded_in_tree_path_dependency_is_not_a_member() {
-        let reqs = load_ok(&[
-            (
-                "Cargo.toml",
-                r#"
-[workspace]
-members = []
-exclude = ["helper"]
-
-[package]
-name = "root"
-version = "0.1.0"
-
-[dependencies]
-helper = { path = "helper" }
-"#,
-            ),
-            (
-                "helper/Cargo.toml",
-                r#"
-[package]
-name = "helper"
-version = "0.1.0"
-
-[dependencies]
-bar = "1"
-
-[dev-dependencies]
-foo = "=1.9.0"
-"#,
-            ),
-        ]);
-
-        assert_eq!(crate_names(&reqs), ["bar"]);
-    }
-
-    #[test]
-    fn out_of_tree_path_dependency_is_not_a_member() {
+    fn a_path_dependency_symlinked_into_the_workspace_is_a_member() {
         let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        let deps = r#"helper = { path = "helper" }"#;
         write(
-            dir.path(),
-            "ws/Cargo.toml",
-            r#"
-[workspace]
-members = []
-
-[package]
-name = "root"
-version = "0.1.0"
-
-[dependencies]
-helper = { path = "../helper" }
-"#,
+            &root,
+            "Cargo.toml",
+            &format!("[workspace]\n{}", package("root", deps)),
         );
-        write(
-            dir.path(),
-            "helper/Cargo.toml",
-            r#"
-[package]
-name = "helper"
-version = "0.1.0"
+        let helper = package("helper", "[dev-dependencies]\nhelper-dev = \"1\"");
+        write(dir.path(), "helper/Cargo.toml", &helper);
+        std::os::unix::fs::symlink("../helper", root.join("helper")).unwrap();
 
-[dev-dependencies]
-foo = "=1.9.0"
-"#,
-        );
+        assert_eq!(crate_names(&load_from(&root).0), ["helper-dev"]);
+    }
 
-        let (reqs, warnings) = load_from(&dir.path().join("ws"));
+    #[test]
+    fn a_crate_is_a_member_only_if_a_member_depends_on_it() {
+        let shared = r#"common = { path = "../common" }"#;
+        let reqs = load_ok(&[
+            (
+                "Cargo.toml",
+                &format!(
+                    "[workspace]\nexclude = [\"bench\"]\n{}",
+                    package(
+                        "root",
+                        "bench = { path = \"bench\" }\nserver = { path = \"server\" }"
+                    )
+                ),
+            ),
+            (
+                "bench/Cargo.toml",
+                &package(
+                    "bench",
+                    &format!("{shared}\nonly = {{ path = \"../only\" }}"),
+                ),
+            ),
+            (
+                "only/Cargo.toml",
+                &package("only", "[dev-dependencies]\ngadget = \"1\""),
+            ),
+            ("server/Cargo.toml", &package("server", shared)),
+            (
+                "common/Cargo.toml",
+                &package("common", "[dev-dependencies]\nwidget = \"1\""),
+            ),
+        ]);
+        assert_eq!(crate_names(&reqs), ["widget"]);
+    }
 
-        assert!(warnings.is_empty());
-        assert!(reqs.is_empty());
+    #[test]
+    fn a_non_members_dependency_warns_only_if_its_manifest_is_broken() {
+        let helper = r#"gone = { path = "../gone", optional = true }
+broken = { path = "../broken" }"#;
+        let (_, warnings) = load(&[
+            (
+                "Cargo.toml",
+                &package("root", r#"helper = { path = "helper" }"#),
+            ),
+            ("helper/Cargo.toml", &package("helper", helper)),
+            ("broken/Cargo.toml", "not a manifest"),
+        ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("broken"), "{warnings:?}");
     }
 
     #[test]
@@ -823,5 +832,28 @@ serde = "1.0"
         assert!(reqs.is_empty());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("No Cargo.toml"));
+    }
+
+    #[test]
+    fn path_dependency_of_a_nested_workspace_inherits_from_its_own_workspace() {
+        let dir = tempdir().unwrap();
+        let root = "[workspace]\nmembers = [\"lib\"]\n\n[workspace.dependencies]\nserde = \"1\"\n";
+        let fuzz = package("lib-fuzz", r#"lib = { path = ".." }"#);
+        write(dir.path(), "Cargo.toml", root);
+        write(
+            dir.path(),
+            "lib/Cargo.toml",
+            &package("lib", "serde.workspace = true"),
+        );
+        write(
+            dir.path(),
+            "lib/fuzz/Cargo.toml",
+            &format!("[workspace]\n{fuzz}"),
+        );
+
+        let (reqs, warnings) = load_from(&dir.path().join("lib/fuzz"));
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(crate_names(&reqs), ["serde"]);
     }
 }
