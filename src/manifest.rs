@@ -423,7 +423,7 @@ unresolved = { workspace = true }
     }
 
     #[test]
-    fn alternate_registry_dependencies_are_skipped_in_every_table() {
+    fn only_crates_io_dependencies_are_read_from_every_table() {
         let reqs = load_ok(&[(
             "Cargo.toml",
             r#"
@@ -434,6 +434,7 @@ version = "0.1.0"
 [dependencies]
 serde = "1.0"
 priv_serde = { package = "serde", version = "=1.0.1", registry = "priv" }
+git_serde = { package = "serde", version = "=1.0.2", git = "https://example.com/serde" }
 by_index = { version = "1.0", registry-index = "sparse+https://alt.example/index/" }
 
 [dev-dependencies]

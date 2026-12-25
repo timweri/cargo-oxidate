@@ -299,7 +299,7 @@ fn a_same_name_version_package_from_another_source_does_not_leak_dependents() {
 }
 
 #[test]
-fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_apart() {
+fn same_name_version_registries_keep_their_dependents_apart() {
     // crates.io `anyhow 1.0.102` is too new and so is a corporate-registry
     // copy at the same version. `app` depends on the copies per row, and may
     // only count as a dependent of the crates.io copy when it really is one.
@@ -318,7 +318,7 @@ fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_
             suggested("1.0.100", 50, &[]),
         ),
         (
-            "control: the crates.io declaration is the pinned one",
+            "control: the crates.io declaration is pinned",
             vec![CRATES_IO_SOURCE, ALT_REGISTRY_SOURCE],
             vec![crates_io("=1.0.102")],
             OutcomeKind::Blocked {

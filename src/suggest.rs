@@ -224,8 +224,9 @@ fn eligible_locked_versions(dependent: &Package, name: &str, source: Option<&str
 }
 
 /// One declaration's requirement and whether it is certainly active. Optional
-/// dependencies are not. Target-specific ones are: Cargo's resolver evaluates
-/// every target table regardless of the host platform.
+/// registry dependencies are not. Target-specific ones are: Cargo's resolver
+/// evaluates every target table regardless of the host platform. Local
+/// declarations always count as active, even optional ones.
 struct Declaration {
     req: VersionReq,
     mandatory: bool,
