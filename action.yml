@@ -41,18 +41,21 @@ inputs:
 runs:
   using: 'composite'
   steps:
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
-
-    - name: Cache cargo-oxidate binary
+    - name: Restore cargo-oxidate binary
       id: cache-binary
       if: env.ACTION_REF != ''
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       env:
         ACTION_REF: ${{ github.action_ref }}
       with:
         path: ~/.cargo-oxidate-bin
         key: cargo-oxidate-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.ACTION_REF }}
+
+    - name: Install Rust toolchain
+      if: steps.cache-binary.outputs.cache-hit != 'true'
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: stable
 
     - name: Build cargo-oxidate
       if: steps.cache-binary.outputs.cache-hit != 'true'
@@ -61,23 +64,27 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         cd "$ACTION_PATH"
+        # The caller's build settings are for its own code and can break this build.
+        unset CARGO_BUILD_TARGET CARGO_BUILD_WARNINGS RUSTC_WRAPPER RUSTFLAGS RUSTUP_TOOLCHAIN
         target_dir="${CARGO_TARGET_DIR:-target}"
-        cargo build --release --target-dir "$target_dir"
+        cargo build --release --locked --target-dir "$target_dir"
         mkdir -p ~/.cargo-oxidate-bin
         cp "$target_dir/release/cargo-oxidate" ~/.cargo-oxidate-bin/
 
-    - name: Resolve cache path
-      if: inputs.cache-responses == 'true'
-      id: cache-path
-      shell: bash
-      run: echo "path=$HOME/.cargo-oxidate-cache/responses.json" >> "$GITHUB_OUTPUT"
+    # Save before the check runs: a failed check would skip a post-job save.
+    - name: Save cargo-oxidate binary
+      if: steps.cache-binary.outputs.cache-primary-key != '' && steps.cache-binary.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cargo-oxidate-bin
+        key: ${{ steps.cache-binary.outputs.cache-primary-key }}
 
     - name: Restore crates.io API responses
       if: inputs.cache-responses == 'true'
       id: restore-cache
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.cache-path.outputs.path }}
+        path: ~/.cargo-oxidate-cache/responses.json
         key: cargo-oxidate-responses-v1-${{ runner.os }}-${{ hashFiles(inputs.cargo-lock-path) }}
         restore-keys: |
           cargo-oxidate-responses-v1-${{ runner.os }}-
@@ -90,15 +97,12 @@ runs:
         INPUT_MIN_AGE_DAYS: ${{ inputs.min-age-days }}
         INPUT_MAX_AGE_DAYS: ${{ inputs.max-age-days }}
         INPUT_EXEMPT_PACKAGES: ${{ inputs.exempt-packages }}
-        INPUT_EXCLUDE_MISSING: ${{ inputs.exclude-missing }}
+        INPUT_EXCLUDE_MISSING: ${{ inputs.exclude-missing == 'true' }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
-        INPUT_SUGGEST_FIX: ${{ inputs.suggest-fix }}
-        CARGO_OXIDATE_CACHE_PATH: ${{ steps.cache-path.outputs.path }}
+        INPUT_SUGGEST_FIX: ${{ inputs.suggest-fix == 'true' }}
+        INPUT_CACHE_RESPONSES: ${{ inputs.cache-responses == 'true' }}
       run: |
-        if [ -z "$CARGO_OXIDATE_CACHE_PATH" ]; then
-          unset CARGO_OXIDATE_CACHE_PATH
-        fi
-
+        unset CARGO_OXIDATE_CACHE_PATH
         ARGS=("$INPUT_CARGO_LOCK_PATH")
 
         if [ -n "$INPUT_MIN_AGE_DAYS" ]; then
@@ -121,12 +125,13 @@ runs:
           ARGS+=("--suggest-fix")
         fi
 
+        if [ "$INPUT_CACHE_RESPONSES" = "true" ]; then
+          ARGS+=("--cache-path" ~/.cargo-oxidate-cache/responses.json)
+        fi
+
         # Convert multiline exempt-packages input to comma-separated
         if [ -n "$INPUT_EXEMPT_PACKAGES" ]; then
-          EXEMPT=$(echo "$INPUT_EXEMPT_PACKAGES" | tr '\n' ',' | sed 's/,*$//')
-          if [ -n "$EXEMPT" ]; then
-            ARGS+=("--exempt" "$EXEMPT")
-          fi
+          ARGS+=("--exempt" "${INPUT_EXEMPT_PACKAGES//$'\n'/,}")
         fi
 
         ~/.cargo-oxidate-bin/cargo-oxidate "${ARGS[@]}" || { code=$?; echo "exit-code=$code" >> "$GITHUB_OUTPUT"; exit "$code"; }
@@ -135,7 +140,7 @@ runs:
     # and worth saving. Exit 2 can leave it partial, so that run saves nothing.
     - name: Save crates.io API responses
       if: (success() || steps.run.outputs.exit-code == '1') && inputs.cache-responses == 'true' && steps.restore-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.cache-path.outputs.path }}
+        path: ~/.cargo-oxidate-cache/responses.json
         key: ${{ steps.restore-cache.outputs.cache-primary-key }}

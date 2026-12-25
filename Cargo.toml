@@ -6,7 +6,6 @@ description = "Check Cargo dependency for packages that are too new or too old"
 license = "MIT"
 authors = ["Thanh Nguyen (timweri)", "Mitchell Grenier (obelisk)"]
 repository = "https://github.com/timweri/cargo-oxidate"
-homepage = "https://github.com/timweri/cargo-oxidate"
 readme = "README.md"
 keywords = ["cargo", "dependencies", "security", "supply-chain", "freshness"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
