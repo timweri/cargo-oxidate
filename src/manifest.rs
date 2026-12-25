@@ -2,36 +2,13 @@ use cargo_toml::{Dependency, DepsSet, Manifest};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-/// A manifest registry identity; aliases are not lockfile source URLs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RequirementSource {
-    /// The default registry or its accepted name/index identities.
-    CratesIo,
-    /// An alternate registry alias or raw index, retained for diagnostics.
-    Registry(String),
-}
-
-/// Registry values Cargo treats as crates.io.
-const CRATES_IO_REGISTRY_NAME: &str = "crates-io";
-const CRATES_IO_GIT_INDEX: &str = "https://github.com/rust-lang/crates.io-index";
-const CRATES_IO_SPARSE_INDEX: &str = "sparse+https://index.crates.io/";
-
-fn is_crates_io_identity(registry: &str) -> bool {
-    matches!(
-        registry,
-        CRATES_IO_REGISTRY_NAME | CRATES_IO_GIT_INDEX | CRATES_IO_SPARSE_INDEX
-    )
-}
-
-/// A registry requirement scoped to its declaring package and registry.
-/// A missing `declaring_version` is unresolved, never a wildcard.
+/// A crates.io requirement scoped to its declaring package.
 pub struct DirectRequirement {
     pub manifest: PathBuf,
     pub declaring_package: String,
-    pub declaring_version: Option<String>,
+    pub declaring_version: String,
     pub crate_name: String,
     pub req: semver::VersionReq,
-    pub source: RequirementSource,
 }
 
 /// The project beside the resolved lockfile. A bare lockfile can still be
@@ -118,7 +95,7 @@ fn uses_parent_workspace(dir: &Path, manifest: &Manifest) -> bool {
     false
 }
 
-/// Collect registry requirements from the root, members and their path
+/// Collect crates.io requirements from the root, members and their path
 /// dependencies. Only members contribute dev dependencies.
 fn load_direct_requirements(
     lockfile_dir: &Path,
@@ -171,7 +148,7 @@ fn load_direct_requirements(
 
     let mut requirements = Vec::new();
     for (path, manifest, is_member) in &manifests {
-        collect_requirements(path, manifest, *is_member, &mut requirements, warnings);
+        collect_requirements(path, manifest, *is_member, &mut requirements);
     }
 
     requirements
@@ -271,57 +248,47 @@ fn collect_requirements(
     manifest: &Manifest,
     include_dev: bool,
     out: &mut Vec<DirectRequirement>,
-    warnings: &mut Vec<String>,
 ) {
     // A workspace root without [package] has no crate identity to scope.
     let Some(package) = manifest.package.as_ref() else {
         return;
     };
-    let declaring_package = package.name().to_string();
-    // Only unresolved `workspace = true` versions fail here; from_path
-    // already applies resolvable workspace inheritance.
-    let declaring_version = package.version.get().ok().map(|v| v.to_string());
 
     for deps in all_dep_sets(manifest, include_dev) {
         for (key, dep) in deps {
-            // Path and git dependencies aren't registry-versioned.
-            if let Some(detail) = dep.detail()
-                && (detail.path.is_some() || detail.git.is_some())
+            // Fails only for an inherited dependency its workspace leaves unresolved.
+            if is_crates_io(dep)
+                && let Ok(req) = dep.try_req()
             {
-                continue;
-            }
-
-            let crate_name = dep.package().unwrap_or(key).to_string();
-            let source = requirement_source(dep);
-            match dep.try_req() {
-                Ok(req) => out.push(DirectRequirement {
+                out.push(DirectRequirement {
                     manifest: manifest_path.to_path_buf(),
-                    declaring_package: declaring_package.clone(),
-                    declaring_version: declaring_version.clone(),
-                    crate_name,
+                    declaring_package: package.name().to_string(),
+                    declaring_version: package.version().to_string(),
+                    crate_name: dep.package().unwrap_or(key).to_string(),
                     req: req.clone(),
-                    source,
-                }),
-                Err(e) => warnings.push(format!(
-                    "Could not determine requirement for {crate_name} in {}: {e}",
-                    manifest_path.display()
-                )),
+                });
             }
         }
     }
 }
 
-/// The registry a dependency names. `from_path` has already applied workspace
-/// inheritance, so `{ workspace = true }` dependencies are read like direct ones.
-fn requirement_source(dep: &Dependency) -> RequirementSource {
-    match dep
-        .detail()
-        .and_then(|d| d.registry.clone().or_else(|| d.registry_index.clone()))
-    {
-        Some(registry) if is_crates_io_identity(&registry) => RequirementSource::CratesIo,
-        Some(registry) => RequirementSource::Registry(registry),
-        None => RequirementSource::CratesIo,
-    }
+/// Whether a dependency comes from crates.io, which is the default registry
+/// and can also be named by its alias or by either index URL.
+fn is_crates_io(dep: &Dependency) -> bool {
+    let Some(detail) = dep.detail() else {
+        return true;
+    };
+    let registry = detail.registry.as_ref().or(detail.registry_index.as_ref());
+    detail.path.is_none()
+        && detail.git.is_none()
+        && matches!(
+            registry.map(String::as_str),
+            None | Some(
+                "crates-io"
+                    | "https://github.com/rust-lang/crates.io-index"
+                    | "sparse+https://index.crates.io/"
+            )
+        )
 }
 
 #[cfg(test)]
@@ -383,7 +350,7 @@ mod tests {
         let serde = find(&reqs, "serde");
         assert_eq!(serde.req, semver::VersionReq::parse("1.0").unwrap());
         assert_eq!(serde.declaring_package, "root");
-        assert_eq!(serde.declaring_version.as_deref(), Some("0.1.0"));
+        assert_eq!(serde.declaring_version, "0.1.0");
     }
 
     #[test]
@@ -404,10 +371,7 @@ serde = "1.0"
             ("member/Cargo.toml", member),
         ]);
 
-        assert_eq!(
-            find(&reqs, "serde").declaring_version.as_deref(),
-            Some("2.3.4")
-        );
+        assert_eq!(find(&reqs, "serde").declaring_version, "2.3.4");
     }
 
     #[test]
@@ -431,7 +395,7 @@ serde = "1.0"
     }
 
     #[test]
-    fn workspace_inherited_dependency_keeps_version_and_registry() {
+    fn workspace_inherited_dependencies_keep_their_version_and_registry() {
         let reqs = load_ok(&[
             (
                 "Cargo.toml",
@@ -440,25 +404,26 @@ serde = "1.0"
 members = ["member"]
 
 [workspace.dependencies]
-serde = { version = "1.0", registry = "priv" }
+serde = "1.0"
+private = { version = "1.0", registry = "priv" }
+unresolved = { workspace = true }
 "#,
             ),
             (
                 "member/Cargo.toml",
-                &package("member", "serde = { workspace = true }"),
+                &package(
+                    "member",
+                    "serde.workspace = true\nprivate.workspace = true\nunresolved.workspace = true",
+                ),
             ),
         ]);
 
-        let serde = find(&reqs, "serde");
-        assert_eq!(serde.req, semver::VersionReq::parse("1.0").unwrap());
-        assert_eq!(
-            serde.source,
-            RequirementSource::Registry("priv".to_string())
-        );
+        assert_eq!(crate_names(&reqs), ["serde"]);
+        assert_eq!(reqs[0].req, semver::VersionReq::parse("1.0").unwrap());
     }
 
     #[test]
-    fn dependency_table_records_registry_identity() {
+    fn alternate_registry_dependencies_are_skipped_in_every_table() {
         let reqs = load_ok(&[(
             "Cargo.toml",
             r#"
@@ -468,7 +433,7 @@ version = "0.1.0"
 
 [dependencies]
 serde = "1.0"
-priv_serde = { package = "serde", version = "1.0", registry = "priv" }
+priv_serde = { package = "serde", version = "=1.0.1", registry = "priv" }
 by_index = { version = "1.0", registry-index = "sparse+https://alt.example/index/" }
 
 [dev-dependencies]
@@ -476,40 +441,18 @@ rand = { version = "0.8", registry = "priv" }
 
 [build-dependencies]
 libc = { version = "0.2", registry = "priv" }
+cc = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.2", registry = "priv" }
+errno = "0.3"
 "#,
         )]);
 
-        let crates_io_serde = reqs
-            .iter()
-            .find(|r| r.crate_name == "serde" && r.source == RequirementSource::CratesIo)
-            .expect("plain serde dependency should resolve to crates.io");
+        assert_eq!(crate_names(&reqs), ["cc", "errno", "serde"]);
         assert_eq!(
-            crates_io_serde.req,
+            find(&reqs, "serde").req,
             semver::VersionReq::parse("1.0").unwrap()
-        );
-
-        let priv_serde = reqs
-            .iter()
-            .find(|r| r.crate_name == "serde" && r.source != RequirementSource::CratesIo)
-            .expect("renamed serde dependency should record its alternate registry");
-        assert_eq!(
-            priv_serde.source,
-            RequirementSource::Registry("priv".to_string())
-        );
-
-        for name in ["rand", "libc", "nix"] {
-            assert_eq!(
-                find(&reqs, name).source,
-                RequirementSource::Registry("priv".to_string()),
-                "{name} should record its alternate registry"
-            );
-        }
-        assert_eq!(
-            find(&reqs, "by_index").source,
-            RequirementSource::Registry("sparse+https://alt.example/index/".to_string())
         );
     }
 
@@ -529,13 +472,7 @@ by_sparse_index = { package = "libc", version = "0.2", registry-index = "sparse+
             ),
         )]);
 
-        for name in ["serde", "rand", "libc"] {
-            assert_eq!(
-                find(&reqs, name).source,
-                RequirementSource::CratesIo,
-                "{name} should resolve to crates.io"
-            );
-        }
+        assert_eq!(crate_names(&reqs), ["libc", "rand", "serde"]);
     }
 
     #[test]

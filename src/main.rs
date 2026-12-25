@@ -323,12 +323,9 @@ fn run(cli: Cli) -> report::RunReport {
                 .push(report::Diagnostic::new("manifest", warning));
         }
 
-        let mut print_suggestion_progress = |progress: suggest::SuggestionProgress| {
+        let mut print_suggestion_progress = |current: usize, total: usize, package: &str| {
             if cli.verbose {
-                eprintln!(
-                    "Checking suggestion [{}/{}] {}",
-                    progress.current, progress.total, progress.package
-                );
+                eprintln!("Checking suggestion [{current}/{total}] {package}");
             }
         };
         let outcomes = suggest::generate_suggestions(

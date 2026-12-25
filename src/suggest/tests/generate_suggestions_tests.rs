@@ -55,10 +55,9 @@ fn local_requirement(
     DirectRequirement {
         manifest: "/work/Cargo.toml".into(),
         declaring_package: declaring_package.to_string(),
-        declaring_version: Some(declaring_version.to_string()),
+        declaring_version: declaring_version.to_string(),
         crate_name: crate_name.to_string(),
         req: VersionReq::parse(req).unwrap(),
-        source: RequirementSource::CratesIo,
     }
 }
 
@@ -148,20 +147,10 @@ fn ignores_violations_that_are_not_too_new() {
 #[test]
 fn a_bad_violation_does_not_abort_the_others() {
     let transport = FakeTransport::default();
-    // "serde" has no scripted response: its unparsable locked version
-    // must be skipped before its versions are fetched.
     transport.index_error("down");
     transport.versions("syn", &[("1.0.0", 50), ("1.1.0", 5)]);
-    let violations = [
-        too_new("serde", "not-a-version"),
-        too_new("down", "1.0.0"),
-        too_new("syn", "1.1.0"),
-    ];
-    let packages = [
-        pkg("serde", "not-a-version", &[]),
-        pkg("down", "1.0.0", &[]),
-        pkg("syn", "1.1.0", &[]),
-    ];
+    let violations = [too_new("down", "1.0.0"), too_new("syn", "1.1.0")];
+    let packages = [pkg("down", "1.0.0", &[]), pkg("syn", "1.1.0", &[])];
     let mut progress = Vec::new();
     let outcomes = generate_suggestions(
         &mut fast_client(transport, None),
@@ -173,22 +162,13 @@ fn a_bad_violation_does_not_abort_the_others() {
             allow_prerelease: false,
             now: now(),
         },
-        &mut |p: SuggestionProgress| {
-            progress.push(format!("{}/{} {}", p.current, p.total, p.package))
-        },
+        &mut |current, total, package| progress.push(format!("{current}/{total} {package}")),
     );
 
-    assert_eq!(progress, ["1/3 serde", "2/3 down", "3/3 syn"]);
+    assert_eq!(progress, ["1/2 down", "2/2 syn"]);
     assert_eq!(
         outcomes,
         [
-            outcome(
-                "serde",
-                "not-a-version",
-                OutcomeKind::Unavailable {
-                    reason: "Locked version is not valid SemVer".into(),
-                }
-            ),
             outcome(
                 "down",
                 "1.0.0",
@@ -321,32 +301,26 @@ fn a_same_name_version_package_from_another_source_does_not_leak_dependents() {
 #[test]
 fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_apart() {
     // crates.io `anyhow 1.0.102` is too new and so is a corporate-registry
-    // copy at the same version. `app` depends on the copies per row, and
-    // declares `anyhow` once for each registry. Only the crates.io
-    // declaration may constrain the crates.io copy, and `app` may only count
-    // as its dependent when it really depends on it.
-    let corp = |req| DirectRequirement {
-        source: RequirementSource::Registry("corp".to_string()),
-        ..local_requirement("app", "0.1.0", "anyhow", req)
-    };
+    // copy at the same version. `app` depends on the copies per row, and may
+    // only count as a dependent of the crates.io copy when it really is one.
     let crates_io = |req| local_requirement("app", "0.1.0", "anyhow", req);
     let cases = [
         (
             "issue reproduction: app uses only the corporate copy",
             vec![ALT_REGISTRY_SOURCE],
-            vec![corp("=1.0.102")],
+            vec![],
             suggested("1.0.100", 50, &[]),
         ),
         (
-            "app uses both copies, the corporate one pinned",
+            "app uses both copies",
             vec![CRATES_IO_SOURCE, ALT_REGISTRY_SOURCE],
-            vec![crates_io("^1.0"), corp("=1.0.102")],
+            vec![crates_io("^1.0")],
             suggested("1.0.100", 50, &[]),
         ),
         (
             "control: the crates.io declaration is the pinned one",
             vec![CRATES_IO_SOURCE, ALT_REGISTRY_SOURCE],
-            vec![crates_io("=1.0.102"), corp("^1.0")],
+            vec![crates_io("=1.0.102")],
             OutcomeKind::Blocked {
                 newest_compliant: "1.0.100".into(),
                 blocker: Blocker {
@@ -500,23 +474,19 @@ fn also_suggested_stays_keyed_by_name_and_version_when_the_blocker_is_duplicated
 #[test]
 fn unavailable_outcomes_keep_the_locked_version_and_qualified_spec() {
     let cases = [
-        ("not-semver", None, "Locked version is not valid SemVer"),
         (
-            "1.0.102",
-            Some(ScriptedResponse::Error),
+            ScriptedResponse::Error,
             "Network error fetching index record for anyhow: connection timed out",
         ),
         (
-            "1.0.102",
-            Some(ScriptedResponse::Http(404, String::new())),
+            ScriptedResponse::Http(404, String::new()),
             "crates.io returned no versions for anyhow",
         ),
     ];
-    for (version, response, reason) in cases {
+    let version = "1.0.102";
+    for (response, reason) in cases {
         let transport = FakeTransport::default();
-        if let Some(response) = response {
-            transport.push(&index_url("anyhow"), response);
-        }
+        transport.push(&index_url("anyhow"), response);
         let packages = [
             pkg("anyhow", version, &[]),
             external_pkg("anyhow", version, ALT_REGISTRY_SOURCE, &[]),
@@ -666,25 +636,6 @@ fn local_declaring_version_mismatch_neither_verifies_nor_constrains() {
     let gathered = gather(FakeTransport::default(), &packages, &requirements, "1.5.0");
     assert!(gathered.constraints.is_empty());
     assert_eq!(gathered.unverified_dependents, ["app"]);
-}
-
-#[test]
-fn only_crates_io_declarations_constrain_the_crates_io_package() {
-    // "app" declares foo on crates.io and, renamed, on a private registry.
-    let private = |req| DirectRequirement {
-        source: RequirementSource::Registry("priv".to_string()),
-        ..local_requirement("app", "0.1.0", "foo", req)
-    };
-    let packages = [non_registry_pkg("app", "0.1.0", &[("foo", "1.9.0")])];
-    for (crates_io_req, private_req) in [("^1.0", "=1.9.0"), ("=1.9.0", "^1.0")] {
-        let requirements = [
-            local_requirement("app", "0.1.0", "foo", crates_io_req),
-            private(private_req),
-        ];
-        let gathered = gather(FakeTransport::default(), &packages, &requirements, "1.9.0");
-        assert_eq!(reqs(&gathered), [crates_io_req]);
-        assert!(gathered.unverified_dependents.is_empty());
-    }
 }
 
 #[test]

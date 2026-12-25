@@ -1,6 +1,6 @@
 use crate::api::{CratesIoClient, IndexRecord, Transport};
 use crate::lockfile::Package;
-use crate::manifest::{DirectRequirement, Project, RequirementSource};
+use crate::manifest::{DirectRequirement, Project};
 use crate::policy::{Decision, FreshnessPolicy};
 use crate::report::{Violation, ViolationKind};
 use chrono::{DateTime, Utc};
@@ -72,13 +72,6 @@ pub enum OutcomeKind {
     },
 }
 
-/// Sent to the progress callback before each downgrade check.
-pub struct SuggestionProgress {
-    pub current: usize,
-    pub total: usize,
-    pub package: String,
-}
-
 /// Whether `a` and `b` share Cargo's symmetric caret-compatible zone: major,
 /// minor when major is zero, or patch when both are zero.
 fn same_compatible_zone(a: &Version, b: &Version) -> bool {
@@ -92,9 +85,8 @@ fn same_compatible_zone(a: &Version, b: &Version) -> bool {
 }
 
 /// Keeps non-yanked compatible versions older than `locked` that pass the
-/// age check or are exempt from it, ordered by semver precedence
-/// descending (publish date breaks ties). Excludes prereleases unless
-/// allowed or `locked` is one.
+/// age check or are exempt from it, highest version first. Excludes
+/// prereleases unless allowed or `locked` is one.
 fn filter_candidates(
     name: &str,
     versions: &[IndexRecord],
@@ -105,7 +97,7 @@ fn filter_candidates(
 ) -> Vec<(Version, i64)> {
     let allow_pre = allow_prerelease || !locked.pre.is_empty();
 
-    let mut candidates: Vec<(Version, DateTime<Utc>, i64)> = versions
+    let mut candidates: Vec<(Version, i64)> = versions
         .iter()
         .filter(|v| !v.yanked)
         .filter_map(|v| {
@@ -131,16 +123,12 @@ fn filter_candidates(
             if parsed.cmp_precedence(locked) != std::cmp::Ordering::Less {
                 return None;
             }
-            Some((parsed, published, age_days))
+            Some((parsed, age_days))
         })
         .collect();
 
-    candidates.sort_by(|(a_ver, a_created, _), (b_ver, b_created, _)| {
-        b_ver
-            .cmp_precedence(a_ver)
-            .then_with(|| b_created.cmp(a_created))
-    });
-    candidates.into_iter().map(|(v, _, age)| (v, age)).collect()
+    candidates.sort_by(|(a, _), (b, _)| b.cmp(a));
+    candidates
 }
 
 /// Check constraints only when an eligible candidate exists. Gathering
@@ -235,77 +223,41 @@ fn eligible_locked_versions(dependent: &Package, name: &str, source: Option<&str
         .len()
 }
 
-/// A single declaration's parsed requirement plus the evidence the shared
-/// attribution policy needs: whether it is definitely active (mandatory) or
-/// merely possible (optional/aliased). Target-specific declarations are
-/// always mandatory too: Cargo's resolver evaluates every target table
-/// regardless of the host platform. Local declarations are always mandatory,
-/// since their representation drops that distinction.
-struct NormalizedDeclaration {
+/// One declaration's requirement and whether it is certainly active. Optional
+/// dependencies are not. Target-specific ones are: Cargo's resolver evaluates
+/// every target table regardless of the host platform.
+struct Declaration {
     req: VersionReq,
     mandatory: bool,
 }
 
-/// The shared attribution policy's decision: which parsed requirements are
-/// verified enforceable, plus whether the parent must still be marked
-/// unverified. Both can hold at once (a mandatory constraint alongside an
-/// uncertain declaration).
-struct AttributionResult {
-    enforced: Vec<VersionReq>,
-    unverified: bool,
-}
-
-/// Applies the requirement-attribution policy shared by local manifests and
-/// registry index records: dedupe by parsed requirement (aliases with an
-/// equal requirement count once), decide multi-version ambiguity, and decide
-/// which requirements are verified enforceable.
+/// Applies the attribution policy shared by local manifests and registry index
+/// records. Returns the enforceable requirements and whether any requirement
+/// remains unverified; both can hold at once.
 fn attribute_requirements(
-    declarations: &[NormalizedDeclaration],
+    declarations: Vec<Declaration>,
     locked_versions: usize,
-) -> AttributionResult {
-    let mut deduped: Vec<NormalizedDeclaration> = Vec::new();
+) -> (Vec<VersionReq>, bool) {
+    // Aliases with an equal requirement count once.
+    let mut deduped: Vec<Declaration> = Vec::new();
     for decl in declarations {
         match deduped.iter_mut().find(|existing| existing.req == decl.req) {
             Some(existing) => existing.mandatory |= decl.mandatory,
-            None => deduped.push(NormalizedDeclaration {
-                req: decl.req.clone(),
-                mandatory: decl.mandatory,
-            }),
+            None => deduped.push(decl),
         }
     }
 
-    if declarations.is_empty() || locked_versions > 1 && deduped.len() > 1 {
-        return AttributionResult {
-            enforced: Vec::new(),
-            unverified: true,
-        };
+    match deduped.as_mut_slice() {
+        [] => return (Vec::new(), true),
+        // The only declaration must explain the edge, even if it is optional.
+        [only] => only.mandatory = true,
+        // Which declaration belongs to which locked version is unknown.
+        _ if locked_versions > 1 => return (Vec::new(), true),
+        _ => {}
     }
-
-    let mut enforced = Vec::new();
-    let mut unverified = false;
-    if deduped.iter().any(|d| d.mandatory) {
-        // A mandatory declaration makes every matching mandatory requirement
-        // definite; matching uncertain declarations remain annotations.
-        for d in deduped {
-            if d.mandatory {
-                enforced.push(d.req);
-            } else {
-                unverified = true;
-            }
-        }
-    } else if let [d] = deduped.as_slice() {
-        // One uncertain declaration is the unique explanation for the edge.
-        enforced.push(d.req.clone());
-    }
-
-    if enforced.is_empty() {
-        unverified = true;
-    }
-
-    AttributionResult {
-        enforced,
-        unverified,
-    }
+    let unverified = deduped.iter().any(|d| !d.mandatory);
+    let enforced = deduped.into_iter().filter(|d| d.mandatory).map(|d| d.req);
+    (enforced.collect(), unverified)
 }
 
 /// Gathers requirements from registry dependents and local manifests.
@@ -326,54 +278,46 @@ fn gather_constraints<T: Transport>(
 
     for dependent in dependents {
         let unverified = if dependent.is_registry {
-            let result = registry_dependent_constraints(
-                client,
-                name_version_index,
-                dependent,
-                name,
-                locked,
-                source,
-            );
-            let unverified = result.unverified;
-            constraints.extend(result.constraints);
+            let (requirements, unverified) =
+                registry_dependent_requirements(client, dependent, name, locked, source);
+            constraints.extend(requirements.into_iter().map(|req| Constraint {
+                blocker_name: dependent.name.clone(),
+                blocker_kind: BlockerKind::Package {
+                    version: dependent.version.clone(),
+                    package_spec: package_spec_of(dependent, name_version_index),
+                },
+                req,
+            }));
             unverified
         } else if dependent.source.is_none() {
             // Only an unsourced non-registry dependent is local; other
             // sources cannot be verified through a workspace manifest.
-            // Match the declaring package's name and version, and only its
-            // crates.io declarations, to avoid unrelated local requirements.
+            // Match the declaring package's name and version to avoid
+            // unrelated local requirements.
             let matching: Vec<&DirectRequirement> = direct_requirements
                 .iter()
                 .filter(|r| r.crate_name == name && r.declaring_package == dependent.name)
-                .filter(|r| r.declaring_version.as_deref() == Some(dependent.version.as_str()))
-                .filter(|r| r.source == RequirementSource::CratesIo)
+                .filter(|r| r.declaring_version == dependent.version)
                 .filter(|r| r.req.matches(locked))
                 .collect();
 
-            let declarations: Vec<NormalizedDeclaration> = matching
-                .iter()
-                .map(|r| NormalizedDeclaration {
-                    req: r.req.clone(),
-                    mandatory: true,
-                })
-                .collect();
+            let declarations = matching.iter().map(|r| Declaration {
+                req: r.req.clone(),
+                mandatory: true,
+            });
             let locked_versions = eligible_locked_versions(dependent, name, source);
-            let result = attribute_requirements(&declarations, locked_versions);
+            let (_, unverified) = attribute_requirements(declarations.collect(), locked_versions);
 
-            if result.unverified {
-                true
-            } else {
-                // Every local declaration is mandatory, so on this
-                // non-ambiguous path `result.enforced` always contains every
-                // deduped requirement from `matching`; no filter is needed to
-                // decide which of `matching` to keep.
+            // All declarations are mandatory, so either every one is
+            // enforced or, when ambiguous, none is.
+            if !unverified {
                 constraints.extend(matching.iter().map(|req| Constraint {
                     blocker_name: manifest_label(&req.manifest, working_dir),
                     blocker_kind: BlockerKind::Manifest,
                     req: req.req.clone(),
                 }));
-                false
             }
+            unverified
         } else {
             // Git and alternate-registry requirements cannot be read here.
             true
@@ -395,29 +339,20 @@ fn gather_constraints<T: Transport>(
 
 /// Requirements a registry dependent's crates.io index record places on
 /// `name` at `locked`, plus whether an uncertain declaration remains.
-struct RegistryConstraints {
-    constraints: Vec<Constraint>,
-    unverified: bool,
-}
-
-fn registry_dependent_constraints<T: Transport>(
+fn registry_dependent_requirements<T: Transport>(
     client: &mut CratesIoClient<T>,
-    name_version_index: &NameVersionIndex,
     dependent: &Package,
     name: &str,
     locked: &Version,
     source: Option<&str>,
-) -> RegistryConstraints {
+) -> (Vec<VersionReq>, bool) {
     // Without a readable index record for the dependent, nothing can be enforced.
     let Ok(Some(record)) = client.fetch_index_record(&dependent.name, &dependent.version) else {
-        return RegistryConstraints {
-            constraints: Vec::new(),
-            unverified: true,
-        };
+        return (Vec::new(), true);
     };
 
     let mut declarations = Vec::new();
-    let mut unverified = false;
+    let mut unparsable = false;
     for dep in &record.deps {
         let real_name = dep.package.as_deref().unwrap_or(&dep.name);
         if dep.kind.as_deref() == Some("dev") || dep.registry.is_some() || real_name != name {
@@ -426,33 +361,16 @@ fn registry_dependent_constraints<T: Transport>(
         match VersionReq::parse(&dep.req) {
             Ok(req) if req.matches(locked) => {
                 let mandatory = dep.optional != Some(true);
-                declarations.push(NormalizedDeclaration { req, mandatory });
+                declarations.push(Declaration { req, mandatory });
             }
             Ok(_) => {}
-            Err(_) => unverified = true,
+            Err(_) => unparsable = true,
         }
     }
 
     let locked_versions = eligible_locked_versions(dependent, name, source);
-    let result = attribute_requirements(&declarations, locked_versions);
-
-    let constraints = result
-        .enforced
-        .into_iter()
-        .map(|req| Constraint {
-            blocker_name: dependent.name.clone(),
-            blocker_kind: BlockerKind::Package {
-                version: dependent.version.clone(),
-                package_spec: package_spec_of(dependent, name_version_index),
-            },
-            req,
-        })
-        .collect();
-
-    RegistryConstraints {
-        unverified: unverified || result.unverified,
-        constraints,
-    }
+    let (enforced, unverified) = attribute_requirements(declarations, locked_versions);
+    (enforced, unverified || unparsable)
 }
 
 /// `path` relative to `working_dir`, with `..` for a crate outside it.
@@ -467,26 +385,18 @@ fn manifest_label(path: &Path, working_dir: &Path) -> String {
     path.display().to_string()
 }
 
-/// Uses a source-qualified pkgid when a shared name and version is ambiguous.
-/// A lockfile source can already end in a `#fragment` (a git source's precise
-/// commit); it is dropped so the result stays a single `{source}#{name}`.
-fn build_package_spec(name: &str, target_source: Option<&str>, is_ambiguous: bool) -> String {
-    match (is_ambiguous, target_source) {
-        (true, Some(source)) => {
-            let source = source.rsplit_once('#').map_or(source, |(base, _)| base);
-            format!("{source}#{name}")
-        }
-        _ => name.to_string(),
-    }
-}
-
 /// Cargo's pkgid for a lockfile package: its bare name unless another package
-/// shares its name and version, then `{source}#{name}`.
+/// shares its name and version, then `{source}#{name}`. A git source's
+/// `#commit` is dropped so the result has a single `#`.
 fn package_spec_of(package: &Package, index: &NameVersionIndex) -> String {
-    let is_ambiguous = index
-        .get(&(package.name.as_str(), package.version.as_str()))
-        .is_some_and(|packages| packages.len() > 1);
-    build_package_spec(&package.name, package.source.as_deref(), is_ambiguous)
+    let same_name_version = &index[&(package.name.as_str(), package.version.as_str())];
+    match package.source.as_deref() {
+        Some(source) if same_name_version.len() > 1 => {
+            let source = source.rsplit_once('#').map_or(source, |(base, _)| base);
+            format!("{source}#{}", package.name)
+        }
+        _ => package.name.clone(),
+    }
 }
 
 pub struct SuggestionOptions<'a> {
@@ -505,7 +415,7 @@ fn suggest_one<T: Transport>(
 ) -> Result<OutcomeKind, String> {
     let project = project?;
     let (name, version, _) = target;
-    let locked = Version::parse(version).map_err(|_| "Locked version is not valid SemVer")?;
+    let locked = Version::parse(version).expect("cargo_lock parsed this version as SemVer");
     let versions = client
         .fetch_index_records(name, version)
         .map_err(|e| e.to_string())?;
@@ -534,13 +444,14 @@ fn suggest_one<T: Transport>(
 }
 
 /// Generates outcomes for "too new" violations; empty when there are none.
+/// Calls `on_progress(current, total, package)` before each downgrade check.
 pub fn generate_suggestions<T: Transport>(
     client: &mut CratesIoClient<T>,
     violations: &[Violation],
     all_packages: &[Package],
     project: Result<&Project, &str>,
     options: SuggestionOptions,
-    on_progress: &mut dyn FnMut(SuggestionProgress),
+    on_progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Vec<Outcome> {
     let too_new: Vec<&Violation> = violations
         .iter()
@@ -552,31 +463,20 @@ pub fn generate_suggestions<T: Transport>(
     let mut outcomes = Vec::with_capacity(too_new.len());
     let mut suggested = HashSet::new();
     for (i, violation) in too_new.iter().enumerate() {
-        on_progress(SuggestionProgress {
-            current: i + 1,
-            total: too_new.len(),
-            package: violation.package.clone(),
-        });
+        on_progress(i + 1, too_new.len(), &violation.package);
 
         let name = violation.package.as_str();
         let version = violation.version.as_str();
-        let same_name_version = name_version_index
-            .get(&(name, version))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-
         // This registry package is the violation target, even if another
         // source shares its name and version.
-        let target_source = same_name_version
+        let target = name_version_index[&(name, version)]
             .iter()
             .find(|p| p.is_registry)
-            .and_then(|p| p.source.as_deref());
-
-        let package_spec = build_package_spec(name, target_source, same_name_version.len() > 1);
+            .expect("violations come from the lockfile's crates.io packages");
 
         let kind = suggest_one(
             client,
-            (name, version, target_source),
+            (name, version, target.source.as_deref()),
             project,
             &dependents_index,
             &name_version_index,
@@ -588,7 +488,7 @@ pub fn generate_suggestions<T: Transport>(
         }
         outcomes.push(Outcome {
             package: violation.package.clone(),
-            package_spec,
+            package_spec: package_spec_of(target, &name_version_index),
             locked_version: violation.version.clone(),
             kind,
         });
