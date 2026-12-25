@@ -1,7 +1,5 @@
 use super::*;
-use crate::api::test_support::{
-    FakeTransport, ScriptedResponse, index_url, instant_policy, versions_url,
-};
+use crate::api::test_support::{FakeTransport, ScriptedResponse, index_url, instant_policy};
 use crate::lockfile::PackageRef;
 use crate::report::Aged;
 use chrono::TimeZone;
@@ -23,7 +21,6 @@ fn age_policy(max_days: Option<u64>) -> FreshnessPolicy {
 trait FakeTransportExt {
     /// Scripts a crate's version list: `(num, days_ago)`, none yanked.
     fn versions(&self, name: &str, entries: &[(&str, i64)]);
-    fn versions_error(&self, name: &str);
     fn index_ok(&self, name: &str, records_ndjson: &str);
     fn index_error(&self, name: &str);
 }
@@ -35,17 +32,12 @@ impl FakeTransportExt for FakeTransport {
             .map(|(num, days_ago)| {
                 let created_at = now() - chrono::Duration::days(*days_ago);
                 format!(
-                    r#"{{"num":"{num}","created_at":"{}","yanked":false}}"#,
+                    r#"{{"vers":"{num}","pubtime":"{}"}}"#,
                     created_at.to_rfc3339()
                 )
             })
             .collect();
-        let body = format!(r#"{{"versions":[{}]}}"#, versions.join(","));
-        self.push(&versions_url(name), ScriptedResponse::Http(200, body));
-    }
-
-    fn versions_error(&self, name: &str) {
-        self.push(&versions_url(name), ScriptedResponse::Error);
+        self.index_ok(name, &versions.join("\n"));
     }
 
     fn index_ok(&self, name: &str, records_ndjson: &str) {
@@ -116,12 +108,12 @@ fn v(s: &str) -> Version {
     Version::parse(s).unwrap()
 }
 
-fn make_version(version: &str, days_ago: i64, yanked: bool) -> CrateVersionInfo {
-    let created_at = now() - chrono::Duration::days(days_ago);
-    CrateVersionInfo {
-        num: version.to_string(),
-        created_at,
+fn make_version(version: &str, days_ago: i64, yanked: bool) -> IndexRecord {
+    IndexRecord {
+        vers: version.to_string(),
         yanked,
+        deps: vec![],
+        pubtime: Some(now() - chrono::Duration::days(days_ago)),
     }
 }
 

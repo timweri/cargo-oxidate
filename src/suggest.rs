@@ -1,4 +1,4 @@
-use crate::api::{CrateVersionInfo, CratesIoClient, Transport};
+use crate::api::{CratesIoClient, IndexRecord, Transport};
 use crate::lockfile::Package;
 use crate::manifest::{DirectRequirement, Project, RequirementSource};
 use crate::policy::{Decision, FreshnessPolicy};
@@ -96,7 +96,7 @@ fn same_compatible_zone(a: &Version, b: &Version) -> bool {
 /// descending (publish date breaks ties). Excludes prereleases unless
 /// allowed or `locked` is one.
 fn filter_candidates(
-    versions: &[CrateVersionInfo],
+    versions: &[IndexRecord],
     locked: &Version,
     policy: &FreshnessPolicy,
     now: DateTime<Utc>,
@@ -108,10 +108,11 @@ fn filter_candidates(
         .iter()
         .filter(|v| !v.yanked)
         .filter_map(|v| {
-            let Decision::Compliant { age_days } = policy.evaluate(Some(v.created_at), now) else {
+            let published = v.pubtime?;
+            let Decision::Compliant { age_days } = policy.evaluate(Some(published), now) else {
                 return None;
             };
-            let parsed = Version::parse(&v.num).ok()?;
+            let parsed = Version::parse(&v.vers).ok()?;
             if !allow_pre && !parsed.pre.is_empty() {
                 return None;
             }
@@ -127,7 +128,7 @@ fn filter_candidates(
             if parsed.cmp_precedence(locked) != std::cmp::Ordering::Less {
                 return None;
             }
-            Some((parsed, v.created_at, age_days))
+            Some((parsed, published, age_days))
         })
         .collect();
 
@@ -497,9 +498,14 @@ fn suggest_one<T: Transport>(
     let project = project?;
     let (name, version, _) = target;
     let locked = Version::parse(version).map_err(|_| "Locked version is not valid SemVer")?;
-    let versions = client.fetch_all_versions(name).map_err(|e| e.to_string())?;
+    let versions = client
+        .fetch_index_records(name, version)
+        .map_err(|e| e.to_string())?;
+    if versions.is_empty() {
+        return Err(format!("crates.io returned no versions for {name}"));
+    }
     let candidates = filter_candidates(
-        &versions,
+        versions,
         &locked,
         options.policy,
         options.now,
