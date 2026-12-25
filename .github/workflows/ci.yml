@@ -44,6 +44,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: timweri/cargo-oxidate@af39489e9e2fe786e3a8808e2f492abf31c53c51 # unreleased main
+      - uses: timweri/cargo-oxidate@8f2eca1a786285d147b4a8131ce1564d7af36a13 # v0.4.0
         with:
           min-age-days: '14'
