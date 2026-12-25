@@ -12,12 +12,14 @@ cargo install cargo-oxidate --locked
 cargo oxidate --min-age-days 14
 ```
 
-A two-day-old release fails this check. Add `--max-age-days 730` to also flag releases older than two years.
-Most projects have some, often crates already at their newest version.
+A two-day-old release fails this check.
 
 ```text
 widget@1.2.3: Below minimum age 14 days (published 2026-12-13, 2 days old)
 ```
+
+Add `--max-age-days 730` to also flag releases older than two years. Expect some you cannot fix,
+because many crates’ newest version is older than that.
 
 ## Results
 
@@ -41,11 +43,17 @@ Add this step after checkout or see the [full workflow](https://github.com/timwe
     min-age-days: 14
 ```
 
-The Action caches responses by default. Set [`cache-responses`](https://github.com/timweri/cargo-oxidate/blob/main/action.yml) to `false` to opt out.
-Also run it on your default branch. Pull requests cannot reuse each other’s caches.
+The Action caches responses by default. Build with `--locked`, or Cargo may update a stale
+lockfile to releases the check never saw.
+
+<details>
+<summary>Caches and extra lockfiles</summary>
+
+Pull requests cannot reuse each other’s caches, so also run the Action on your default branch.
 
 Each run checks one lockfile. Add a step with its own `cargo-lock-path` for each extra lockfile.
-Build with `--locked`, or Cargo may update a stale lockfile to releases the check never saw.
+
+</details>
 
 ## Suggest downgrades
 
@@ -62,7 +70,7 @@ cargo update -p widget@1.2.3 --precise 1.2.2
 
 Review and run the commands in order from the same directory. Cargo may reject a suggestion.
 Rerun the check and your tests afterward.
-A downgrade can lock other new releases. With Cargo 1.100 or later, set
+A downgrade can bring other new releases into `Cargo.lock`. With Cargo 1.100 or later, set
 `CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="14 days"` while you run the commands to avoid that.
 
 <details>
