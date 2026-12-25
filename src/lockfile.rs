@@ -73,7 +73,7 @@ pub fn load(path: &Path, working_dir: &Path) -> Result<LoadedLockfile> {
         anyhow::bail!("Cargo.lock has no packages: {}", path.display());
     }
 
-    let packages = lockfile
+    let packages: Vec<Package> = lockfile
         .packages
         .into_iter()
         // Cargo still reads the legacy `[root]` table as another package.
@@ -94,6 +94,19 @@ pub fn load(path: &Path, working_dir: &Path) -> Result<LoadedLockfile> {
                 .collect(),
         })
         .collect();
+
+    // The report prints names and sources. A line break or escape code in one
+    // could forge a line, such as a command to paste.
+    let has_control = |text: &str| text.contains(char::is_control);
+    if packages
+        .iter()
+        .any(|p| has_control(&p.name) || p.source.as_deref().is_some_and(has_control))
+    {
+        anyhow::bail!(
+            "Cargo.lock has a control character in a package name or source: {}",
+            path.display()
+        );
+    }
 
     Ok(LoadedLockfile {
         path: canonical,
@@ -390,6 +403,22 @@ source = "registry+https://example.com/index"
 
             let error = load(Path::new("Cargo.lock"), dir.path()).err().unwrap();
             assert!(error.to_string().contains("no packages"), "{error}");
+        }
+    }
+
+    #[test]
+    fn control_characters_in_names_and_sources_are_rejected() {
+        let git = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"git+https://example.com/a?branch=%0A#abc\"\n";
+        for contents in [
+            registry_entry("serde#\\n", "1.0.0"),
+            registry_entry("serde#\\u001b[2K", "1.0.0"),
+            git.to_string(),
+        ] {
+            let dir = tempdir().unwrap();
+            write_lockfile(dir.path(), &contents);
+
+            let error = load(Path::new("Cargo.lock"), dir.path()).err().unwrap();
+            assert!(error.to_string().contains("control character"), "{error}");
         }
     }
 

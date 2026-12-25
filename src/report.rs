@@ -319,25 +319,28 @@ fn update_command(outcome: &Outcome, suggested_version: &str, manifest: Option<&
         locked_version,
         ..
     } = outcome;
-    let mut command =
-        format!("cargo update -p {package_spec}@{locked_version} --precise {suggested_version}");
+    let spec = shell_word(&format!("{package_spec}@{locked_version}"));
+    let mut command = format!("cargo update -p {spec} --precise {suggested_version}");
     if let Some(path) = manifest {
         command.push_str(" --manifest-path ");
         if path.starts_with('-') {
             command.push_str("./");
         }
-        if path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-        {
-            command.push_str(path);
-        } else {
-            // A single quote ends a POSIX shell literal. Escape it outside
-            // the literal, then reopen it for the rest of the path.
-            command.push_str(&format!("'{}'", path.replace('\'', "'\\''")));
-        }
+        command.push_str(&shell_word(path));
     }
     command
+}
+
+/// Quotes a word from the lockfile or file system for a POSIX shell, if it needs it.
+fn shell_word(word: &str) -> String {
+    let is_safe = |b: u8| b.is_ascii_alphanumeric() || b"/._-+:#@".contains(&b);
+    // A leading `#` starts a comment.
+    if word.bytes().all(is_safe) && !word.starts_with('#') {
+        return word.to_string();
+    }
+    // A single quote ends a POSIX shell literal. Escape it outside the
+    // literal, then reopen it for the rest of the word.
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 pub fn unavailable_message(outcome: &Outcome, reason: &str) -> String {
@@ -421,6 +424,30 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn suggested_commands_quote_unusual_specs_and_paths() {
+        let command = |package_spec: &str, manifest| {
+            let outcome = Outcome {
+                package: "serde".into(),
+                package_spec: package_spec.into(),
+                locked_version: "1.0.1".into(),
+                kind: OutcomeKind::NoEligibleDowngrade,
+            };
+            update_command(&outcome, "1.0.0", Some(manifest))
+        };
+
+        let spec = "registry+https://github.com/rust-lang/crates.io-index#serde";
+        assert_eq!(
+            command(spec, "app/Cargo.toml"),
+            format!("cargo update -p {spec}@1.0.1 --precise 1.0.0 --manifest-path app/Cargo.toml")
+        );
+        assert_eq!(
+            command("serde?$(touch x)", "#it's/Cargo.toml"),
+            r"cargo update -p 'serde?$(touch x)@1.0.1' --precise 1.0.0 --manifest-path '#it'\''s/Cargo.toml'"
+        );
+        assert!(command("serde", "#app/Cargo.toml").ends_with(" '#app/Cargo.toml'"));
     }
 
     #[test]
