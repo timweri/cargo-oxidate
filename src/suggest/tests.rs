@@ -53,8 +53,8 @@ impl FakeTransportExt for FakeTransport {
 }
 
 /// A client with retry/pacing delays zeroed out, so the suite doesn't sleep.
-fn fast_client(transport: FakeTransport, cache: Option<&Path>) -> CratesIoClient<FakeTransport> {
-    CratesIoClient::with_transport(transport, cache, 24, instant_policy(1))
+fn fast_client(transport: FakeTransport) -> CratesIoClient<FakeTransport> {
+    CratesIoClient::with_transport(transport, None, 24, instant_policy(1))
 }
 
 fn too_new(package: &str, locked_version: &str) -> Violation {
@@ -83,7 +83,7 @@ fn suggestions(
     requirements: Vec<DirectRequirement>,
 ) -> Vec<Outcome> {
     generate_suggestions(
-        &mut fast_client(transport, None),
+        &mut fast_client(transport),
         violations,
         packages,
         Ok(&project(requirements)),

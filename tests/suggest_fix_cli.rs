@@ -112,7 +112,7 @@ fn mixed_cache(dir: &Path, gamma_requirement: &str) -> PathBuf {
             ("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
             ("beta", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
             ("gamma", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("delta", "1.5.0", 2, vec![("1.5.0", 2)]),
+            ("delta", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0-rc.1", 80)]),
             ("consumer", "2.0.0", 100, vec![("2.0.0", 100)]),
         ],
     );
@@ -126,9 +126,13 @@ fn suggest_fix_cli_reports_mixed_outcomes_and_preserves_project_files() {
     let cache = mixed_cache(project.path(), "^1.5");
     let manifest_before = fs::read(project.path().join("Cargo.toml")).unwrap();
     let lock_before = fs::read(project.path().join("Cargo.lock")).unwrap();
-    let output = run_suggest_fix(project.path(), &cache, &[]);
+    let output = run_suggest_fix(project.path(), &cache, &["--max-age-days", "90"]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("  consumer@2.0.0: Above maximum age 90 days (published "),
+        "stdout was:\n{stdout}"
+    );
     assert!(
         stdout.contains("cargo update -p alpha@1.5.0 --precise 1.4.0"),
         "stdout was:\n{stdout}"
@@ -217,9 +221,13 @@ fn suggest_fix_cli_reports_excluded_lower_versions_as_no_eligible_downgrade() {
 fn suggest_fix_cli_retains_best_effort_qualification() {
     let project = copied_fixture();
     let cache = mixed_cache(project.path(), "not a requirement");
-    let output = run_suggest_fix(project.path(), &cache, &[]);
+    let output = run_suggest_fix(project.path(), &cache, &["--include-prerelease"]);
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("cargo update -p delta@1.5.0 --precise 1.4.0-rc.1"),
+        "stdout was:\n{stdout}"
+    );
     assert!(
         stdout.contains("requirement of consumer unverified"),
         "stdout was:\n{stdout}"
@@ -241,16 +249,7 @@ fn suggest_fix_cli_retains_best_effort_qualification() {
 #[test]
 fn violations_without_suggest_fix_print_no_downgrade_output() {
     let project = copied_fixture();
-    let cache = write_cache(
-        project.path(),
-        &[
-            ("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)]),
-            ("beta", "1.5.0", 100, vec![]),
-            ("gamma", "1.5.0", 100, vec![]),
-            ("delta", "1.5.0", 100, vec![]),
-            ("consumer", "2.0.0", 100, vec![]),
-        ],
-    );
+    let cache = mixed_cache(project.path(), "^1.5");
     let output = run_oxidate(
         project.path(),
         &[
@@ -296,15 +295,6 @@ fn suggest_fix_over_a_compliant_registry_package_prints_no_command() {
         "stdout was:\n{stdout}"
     );
     assert!(!stdout.contains("cargo update"), "stdout was:\n{stdout}");
-}
-
-#[test]
-fn suggest_fix_without_min_age_days_is_a_usage_error() {
-    let project = copied_fixture();
-    let output = run_oxidate(project.path(), &["--suggest-fix"]);
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("--min-age-days"), "stderr was:\n{stderr}");
 }
 
 #[cfg(unix)]
@@ -363,11 +353,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stdout.contains("--manifest-path Cargo.toml"), "{stdout}");
     assert!(stderr.contains("matching Cargo.toml"), "{stderr}");
+    let json = suggestions_json(project.path(), &cache, "Cargo.lock");
+    assert_eq!(json["warnings"][0]["category"], "manifest");
 }
 
 fn assert_updates_unavailable(report: &Value, reason: &str) {
     let outcomes = report["suggestions"].as_array().unwrap();
     assert_eq!(outcomes.len(), 4);
+    assert_eq!(report["warnings"].as_array().unwrap().len(), 4);
     for outcome in outcomes {
         assert_eq!(outcome["kind"], "unavailable", "{outcome}");
         assert!(
@@ -451,10 +444,15 @@ version = "0.1.0"
     )
     .unwrap();
 
-    let output = run_oxidate(project.path(), &["--suggest-fix", "--min-age-days", "30"]);
+    // A lockfile is not a cache, so the report also carries a cache warning.
+    let not_a_cache = project.path().join("Cargo.lock");
+    let output = run_suggest_fix(project.path(), &not_a_cache, &["--format", "json"]);
     assert!(output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!stderr.contains("No Cargo.toml"), "stderr was:\n{stderr}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["suggestions"], json!([]));
+    assert_eq!(report["warnings"][0]["category"], "cache");
 }
 
 fn write_crate_source(dir: &Path, name: &str, version: &str) {
