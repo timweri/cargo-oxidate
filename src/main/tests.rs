@@ -155,7 +155,7 @@ fn unsupported_entries_are_counted_before_exemptions() {
         Some(30),
         None,
         false,
-        vec!["same".into()],
+        vec!["same@1.0.0".into()],
     ))
     .unwrap();
     let report = check_packages(
