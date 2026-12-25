@@ -5,14 +5,15 @@ The check covers direct and transitive dependencies. It skips Git, path and alte
 
 ## Quick start
 
-From your workspace root, flag releases younger than 14 days or older than 730 days.
+From your workspace root, flag releases younger than 14 days.
 
 ```sh
 cargo install cargo-oxidate --locked
-cargo oxidate --min-age-days 14 --max-age-days 730
+cargo oxidate --min-age-days 14
 ```
 
-Use either limit or both. A two-day-old release fails this check.
+A two-day-old release fails this check. Add `--max-age-days 730` to also flag releases older than two years.
+Most projects have some, often crates already at their newest version.
 
 ```text
 widget@1.2.3: Below minimum age 14 days (published 2026-12-13, 2 days old)
@@ -35,18 +36,21 @@ widget@1.2.3: Below minimum age 14 days (published 2026-12-13, 2 days old)
 Add this step after checkout or see the [full workflow](https://github.com/timweri/cargo-oxidate/blob/main/examples/usage.yml).
 
 ```yaml
-- uses: timweri/cargo-oxidate@v0.3.1
+- uses: timweri/cargo-oxidate@v0.3.0
   with:
     min-age-days: 14
-    max-age-days: 730
 ```
 
 The Action caches responses by default. Set [`cache-responses`](https://github.com/timweri/cargo-oxidate/blob/main/action.yml) to `false` to opt out.
+Also run it on your default branch. Pull requests cannot reuse each other’s caches.
+
+Each run checks one lockfile. Add a step with its own `cargo-lock-path` for each extra lockfile.
+Build with `--locked`, or Cargo may update a stale lockfile to releases the check never saw.
 
 ## Suggest downgrades
 
 ```sh
-cargo oxidate --min-age-days 14 --max-age-days 730 --suggest-fix
+cargo oxidate --min-age-days 14 --suggest-fix
 ```
 
 For each release that’s too new, `--suggest-fix` looks for the newest eligible downgrade.
@@ -58,6 +62,8 @@ cargo update -p widget@1.2.3 --precise 1.2.2
 
 Review and run the commands in order from the same directory. Cargo may reject a suggestion.
 Rerun the check and your tests afterward.
+A downgrade can lock other new releases. With Cargo 1.100 or later, set
+`CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="14 days"` while you run the commands to avoid that.
 
 <details>
 <summary>Workspace and dependency rules</summary>
@@ -76,10 +82,10 @@ when the tool cannot confirm they are active.
 The CLI spaces crates.io API requests one second apart. Caching speeds up repeat checks.
 
 ```sh
-cargo oxidate --min-age-days 14 --max-age-days 730 --cache-path .cache/oxidate.json
+cargo oxidate --min-age-days 14 --cache-path ~/.cache/cargo-oxidate.json
 ```
 
-You can also set `CARGO_OXIDATE_CACHE_PATH`. Use a regular file.
+You can also set `CARGO_OXIDATE_CACHE_PATH`. Use a regular file outside the checkout, because the check trusts its dates.
 Publish dates stay cached indefinitely. Version listings expire after 24 hours by default.
 
 ## CLI reference
