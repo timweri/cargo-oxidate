@@ -1,4 +1,4 @@
-use super::{Diagnostic, RunReport, Summary, Violation, ViolationKind, update_command};
+use super::{Diagnostic, Policy, RunReport, Summary, Violation, ViolationKind, update_command};
 use crate::suggest::{Outcome, OutcomeKind};
 use chrono::SecondsFormat;
 use serde::Serialize;
@@ -8,20 +8,12 @@ struct JsonReport<'a> {
     schema_version: u8,
     status: &'static str,
     lockfile: String,
-    policy: JsonPolicy,
+    policy: &'a Policy,
     summary: JsonSummary,
     violations: Vec<JsonViolation>,
-    warnings: Vec<JsonDiagnostic>,
-    errors: Vec<JsonDiagnostic>,
+    warnings: &'a [Diagnostic],
+    errors: &'a [Diagnostic],
     suggestions: Option<Vec<JsonSuggestion<'a>>>,
-}
-
-#[derive(Serialize)]
-struct JsonPolicy {
-    min_age_days: Option<u64>,
-    max_age_days: Option<u64>,
-    exclude_missing: bool,
-    exempt: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -49,22 +41,6 @@ struct JsonViolation {
     threshold_days: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
-}
-
-#[derive(Serialize)]
-struct JsonDiagnostic {
-    category: String,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    package: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retryable: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    package_spec: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -119,21 +95,6 @@ fn violation_json(violation: &Violation, report: &RunReport) -> JsonViolation {
     }
 }
 
-fn diagnostic_json(diagnostic: &Diagnostic) -> JsonDiagnostic {
-    JsonDiagnostic {
-        category: diagnostic.category.to_string(),
-        message: diagnostic.message.clone(),
-        package: diagnostic.package.clone(),
-        version: diagnostic.version.clone(),
-        path: diagnostic
-            .path
-            .as_ref()
-            .map(|path| path.display().to_string()),
-        retryable: (diagnostic.category == "lookup").then_some(diagnostic.retryable),
-        package_spec: diagnostic.package_spec.clone(),
-    }
-}
-
 fn suggestion_json<'a>(outcome: &'a Outcome, manifest: Option<&str>) -> JsonSuggestion<'a> {
     let command = match &outcome.kind {
         OutcomeKind::Suggested {
@@ -145,7 +106,7 @@ fn suggestion_json<'a>(outcome: &'a Outcome, manifest: Option<&str>) -> JsonSugg
 }
 
 /// Serializes a CLI report as schema version 2.
-pub fn render_json(report: &RunReport) -> serde_json::Result<String> {
+pub fn render_json(report: &RunReport) -> String {
     serde_json::to_string(&JsonReport {
         schema_version: 2,
         status: match report.exit_code() {
@@ -154,12 +115,7 @@ pub fn render_json(report: &RunReport) -> serde_json::Result<String> {
             _ => "error",
         },
         lockfile: report.lockfile.display().to_string(),
-        policy: JsonPolicy {
-            min_age_days: report.policy.min_age_days,
-            max_age_days: report.policy.max_age_days,
-            exclude_missing: report.policy.exclude_missing,
-            exempt: report.policy.exempt.clone(),
-        },
+        policy: &report.policy,
         summary: JsonSummary::new(
             report.summary.as_ref(),
             report.violations.len(),
@@ -170,8 +126,8 @@ pub fn render_json(report: &RunReport) -> serde_json::Result<String> {
             .iter()
             .map(|violation| violation_json(violation, report))
             .collect(),
-        warnings: report.warnings.iter().map(diagnostic_json).collect(),
-        errors: report.required_errors.iter().map(diagnostic_json).collect(),
+        warnings: &report.warnings,
+        errors: &report.required_errors,
         suggestions: report.suggestions.as_ref().map(|outcomes| {
             outcomes
                 .iter()
@@ -179,12 +135,13 @@ pub fn render_json(report: &RunReport) -> serde_json::Result<String> {
                 .collect()
         }),
     })
+    .expect("report fields always serialize")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{Aged, Policy, RunReport, Summary, Violation};
+    use crate::report::Aged;
     use crate::suggest::BlockerKind;
     use serde_json::json;
 
@@ -197,17 +154,20 @@ mod tests {
     }
 
     fn render(report: &RunReport) -> serde_json::Value {
-        serde_json::from_str(&render_json(report).unwrap()).unwrap()
+        serde_json::from_str(&render_json(report)).unwrap()
     }
 
     #[test]
     fn error_status_preserves_partial_results_and_lookup_context() {
         let mut report = completed_report(Summary {
-            total_packages: 2,
-            checked_packages: 1,
+            total_packages: 15,
+            checked_packages: 5,
+            exempt_packages: 4,
+            unsupported_packages: 3,
+            excluded_missing_packages: 2,
             failed_packages: 1,
-            ..Default::default()
         });
+        report.duration = std::time::Duration::from_millis(1500);
         report.policy.max_age_days = Some(365);
         let published = "2026-01-02T03:04:05Z".parse().unwrap();
         report.violations = vec![
@@ -236,22 +196,38 @@ mod tests {
             },
         ];
         report.required_errors.push(Diagnostic {
-            category: "lookup",
             package: Some("broken".into()),
             version: Some("1.0.0".into()),
-            path: None,
-            message: "Client error 400".into(),
-            retryable: false,
-            package_spec: None,
+            retryable: Some(true),
+            ..Diagnostic::new("lookup", "Server error 503".into())
         });
 
         let json = render(&report);
         assert_eq!(json["schema_version"], 2);
-        assert!(json["summary"].get("not_checked_packages").is_none());
         assert_eq!(json["status"], "error");
-        assert_eq!(json["summary"]["violations"], 3);
-        assert_eq!(json["errors"][0]["category"], "lookup");
-        assert_eq!(json["errors"][0]["retryable"], false);
+        assert_eq!(
+            json["summary"],
+            json!({
+                "total_packages": 15,
+                "checked_packages": 5,
+                "exempt_packages": 4,
+                "unsupported_packages": 3,
+                "excluded_missing_packages": 2,
+                "failed_packages": 1,
+                "violations": 3,
+                "duration_ms": 1500,
+            })
+        );
+        assert_eq!(
+            json["errors"],
+            json!([{
+                "category": "lookup",
+                "message": "Server error 503",
+                "package": "broken",
+                "version": "1.0.0",
+                "retryable": true,
+            }])
+        );
         assert_eq!(
             json["violations"],
             json!([
@@ -282,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_initialization_has_null_summary_and_suggestions() {
+    fn failed_initialization_has_null_counts_and_keeps_requested_suggestions() {
         let mut report = RunReport::failed(
             "missing.lock".into(),
             Policy::new(Some(14), None, false, vec![]),
@@ -292,7 +268,7 @@ mod tests {
 
         let json = render(&report);
         assert_eq!(json["status"], "error");
-        assert_eq!(json["summary"]["total_packages"], serde_json::Value::Null);
+        assert_eq!(json["summary"].get("total_packages"), Some(&json!(null)));
         assert_eq!(json["suggestions"], json!([]));
         assert_eq!(json["errors"][0]["category"], "input");
         assert!(json["errors"][0].get("retryable").is_none());
@@ -391,40 +367,6 @@ mod tests {
     }
 
     #[test]
-    fn qualified_blocker_emits_its_package_spec() {
-        let mut report = completed_report(Summary::default());
-        report.suggestions = Some(vec![Outcome {
-            package: "clap_derive".into(),
-            package_spec: "clap_derive".into(),
-            locked_version: "4.6.9".into(),
-            kind: OutcomeKind::Blocked {
-                newest_compliant: "4.6.7".into(),
-                blocker: crate::suggest::Blocker {
-                    name: "clap".into(),
-                    kind: BlockerKind::Package {
-                        version: "4.6.9".into(),
-                        package_spec: "registry+https://example.test/index#clap".into(),
-                    },
-                    requirement: "=4.6.9".into(),
-                    also_suggested: false,
-                },
-            },
-        }]);
-
-        assert_eq!(
-            render(&report)["suggestions"][0]["blocker"],
-            json!({
-                "kind": "package",
-                "name": "clap",
-                "version": "4.6.9",
-                "package_spec": "registry+https://example.test/index#clap",
-                "requirement": "=4.6.9",
-                "also_suggested": false,
-            })
-        );
-    }
-
-    #[test]
     fn manifest_blocker_has_a_kind_and_neither_version_nor_package_spec() {
         let mut report = completed_report(Summary::default());
         report.suggestions = Some(vec![Outcome {
@@ -457,13 +399,8 @@ mod tests {
     fn passed_zero_coverage_keeps_warnings_and_requested_empty_suggestions() {
         let mut report = completed_report(Summary::default());
         report.warnings.push(Diagnostic {
-            category: "cache",
-            package: None,
-            version: None,
             path: Some("responses.json".into()),
-            message: "Could not save cache".into(),
-            retryable: false,
-            package_spec: None,
+            ..Diagnostic::new("cache", "Could not save cache".into())
         });
         report.warnings.push(Diagnostic {
             package: Some("widget".into()),

@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::test_support::{
-    FakeTransport, ScriptedResponse, api_only_transport, instant_policy, version_body, version_url,
+    ScriptedResponse, api_only_transport, instant_policy, version_body, version_url,
 };
 
 fn package(name: &str, version: &str, is_registry: bool) -> lockfile::Package {
@@ -11,6 +11,31 @@ fn package(name: &str, version: &str, is_registry: bool) -> lockfile::Package {
         source: None,
         dependencies: vec![],
     }
+}
+
+/// Runs `check_packages` against one HTTP status per name and version. A 200
+/// says that the version was published just now.
+fn check(
+    policy: report::Policy,
+    responses: &[(&str, &str, u16)],
+    packages: &[lockfile::Package],
+) -> report::RunReport {
+    let now = chrono::Utc::now();
+    let transport = api_only_transport();
+    for &(name, version, status) in responses {
+        transport.push(
+            &version_url(name, version),
+            ScriptedResponse::Http(status, version_body(now)),
+        );
+    }
+    check_packages(
+        &mut api::CratesIoClient::with_transport(transport, None, 24, instant_policy(1)),
+        &policy::FreshnessPolicy::new(&policy).unwrap(),
+        packages,
+        PathBuf::from("Cargo.lock"),
+        now,
+        false,
+    )
 }
 
 #[test]
@@ -37,29 +62,14 @@ fn suggest_fix_and_include_prerelease_require_their_prerequisite_flags() {
 
 #[test]
 fn required_lookup_errors_take_precedence_and_keep_other_findings() {
-    let now = chrono::Utc::now();
-    let transport = api_only_transport();
-    transport.push(
-        &version_url("young", "1.0.0"),
-        ScriptedResponse::Http(200, version_body(now)),
-    );
-    transport.push(
-        &version_url("missing", "1.0.0"),
-        ScriptedResponse::Http(404, String::new()),
-    );
-    transport.push(
-        &version_url("broken", "1.0.0"),
-        ScriptedResponse::Http(400, String::new()),
-    );
-    transport.push(
-        &version_url("flaky", "2.0.0"),
-        ScriptedResponse::Http(503, String::new()),
-    );
-    let policy =
-        policy::FreshnessPolicy::new(&report::Policy::new(Some(30), None, false, vec![])).unwrap();
-    let report = check_packages(
-        &mut api::CratesIoClient::with_transport(transport, None, 24, instant_policy(1)),
-        &policy,
+    let report = check(
+        report::Policy::new(Some(30), None, false, vec![]),
+        &[
+            ("young", "1.0.0", 200),
+            ("missing", "1.0.0", 404),
+            ("broken", "1.0.0", 400),
+            ("flaky", "2.0.0", 503),
+        ],
         &[
             package("young", "1.0.0", true),
             package("missing", "1.0.0", true),
@@ -67,9 +77,6 @@ fn required_lookup_errors_take_precedence_and_keep_other_findings() {
             package("flaky", "2.0.0", true),
             package("local", "0.1.0", false),
         ],
-        PathBuf::from("Cargo.lock"),
-        now,
-        None,
     );
 
     let summary = report.summary.as_ref().unwrap();
@@ -82,29 +89,19 @@ fn required_lookup_errors_take_precedence_and_keep_other_findings() {
     assert_eq!(report.required_errors.len(), 2);
     assert_eq!(report.required_errors[0].package.as_deref(), Some("broken"));
     assert_eq!(report.required_errors[0].version.as_deref(), Some("1.0.0"));
-    assert!(!report.required_errors[0].retryable);
+    assert!(report.required_errors[0].message.contains("400"));
+    assert_eq!(report.required_errors[0].retryable, Some(false));
     assert_eq!(report.required_errors[1].package.as_deref(), Some("flaky"));
     assert_eq!(report.required_errors[1].version.as_deref(), Some("2.0.0"));
-    assert!(report.required_errors[1].retryable);
+    assert_eq!(report.required_errors[1].retryable, Some(true));
 }
 
 #[test]
 fn excluded_missing_dates_are_not_required_errors() {
-    let now = chrono::Utc::now();
-    let transport = api_only_transport();
-    transport.push(
-        &version_url("missing", "1.0.0"),
-        ScriptedResponse::Http(404, String::new()),
-    );
-    let policy =
-        policy::FreshnessPolicy::new(&report::Policy::new(Some(30), None, true, vec![])).unwrap();
-    let report = check_packages(
-        &mut api::CratesIoClient::with_transport(transport, None, 24, instant_policy(1)),
-        &policy,
+    let report = check(
+        report::Policy::new(Some(30), None, true, vec![]),
+        &[("missing", "1.0.0", 404)],
         &[package("missing", "1.0.0", true)],
-        PathBuf::from("Cargo.lock"),
-        now,
-        None,
     );
 
     assert_eq!(report.exit_code(), 0);
@@ -115,27 +112,14 @@ fn excluded_missing_dates_are_not_required_errors() {
 
 #[test]
 fn exclude_missing_keeps_lookup_failures_and_later_violations() {
-    let now = chrono::Utc::now();
-    let transport = api_only_transport();
-    for (name, status, body) in [
-        ("missing", 404, String::new()),
-        ("flaky", 503, String::new()),
-        ("young", 200, version_body(now)),
-    ] {
-        transport.push(
-            &version_url(name, "1.0.0"),
-            ScriptedResponse::Http(status, body),
-        );
-    }
-    let policy =
-        policy::FreshnessPolicy::new(&report::Policy::new(Some(30), None, true, vec![])).unwrap();
-    let report = check_packages(
-        &mut api::CratesIoClient::with_transport(transport, None, 24, instant_policy(1)),
-        &policy,
+    let report = check(
+        report::Policy::new(Some(30), None, true, vec![]),
+        &[
+            ("missing", "1.0.0", 404),
+            ("flaky", "1.0.0", 503),
+            ("young", "1.0.0", 200),
+        ],
         &["missing", "flaky", "young"].map(|name| package(name, "1.0.0", true)),
-        PathBuf::from("Cargo.lock"),
-        now,
-        None,
     );
 
     assert_eq!(report.exit_code(), 2);
@@ -151,28 +135,13 @@ fn exclude_missing_keeps_lookup_failures_and_later_violations() {
 
 #[test]
 fn unsupported_entries_are_counted_before_exemptions() {
-    let policy = policy::FreshnessPolicy::new(&report::Policy::new(
-        Some(30),
-        None,
-        false,
-        vec!["same@1.0.0".into()],
-    ))
-    .unwrap();
-    let report = check_packages(
-        &mut api::CratesIoClient::with_transport(
-            FakeTransport::default(),
-            None,
-            24,
-            instant_policy(1),
-        ),
-        &policy,
+    let report = check(
+        report::Policy::new(Some(30), None, false, vec!["same@1.0.0".into()]),
+        &[],
         &[
             package("same", "1.0.0", false),
             package("same", "1.0.0", true),
         ],
-        PathBuf::from("Cargo.lock"),
-        chrono::Utc::now(),
-        None,
     );
 
     assert_eq!(report.exit_code(), 0);

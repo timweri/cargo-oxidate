@@ -1,5 +1,6 @@
 use crate::suggest::{BlockerKind, Outcome, OutcomeKind};
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ pub struct Violation {
 }
 
 /// The normalized age policy used for a run.
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 pub struct Policy {
     pub min_age_days: Option<u64>,
     pub max_age_days: Option<u64>,
@@ -69,26 +70,33 @@ pub struct Summary {
     pub failed_packages: usize,
 }
 
+/// Serialized as is in the JSON report.
+#[derive(Serialize)]
 pub struct Diagnostic {
     pub category: &'static str,
-    pub package: Option<String>,
-    pub version: Option<String>,
-    pub path: Option<PathBuf>,
     pub message: String,
-    pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Set only for lookup errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub package_spec: Option<String>,
 }
 
 impl Diagnostic {
-    /// A non-retryable diagnostic with no package, version, or path.
     pub fn new(category: &'static str, message: String) -> Self {
         Self {
             category,
+            message,
             package: None,
             version: None,
             path: None,
-            message,
-            retryable: false,
+            retryable: None,
             package_spec: None,
         }
     }
@@ -128,15 +136,9 @@ impl RunReport {
 
     pub fn failed(lockfile: PathBuf, policy: Policy, message: impl Into<String>) -> Self {
         Self {
-            lockfile,
-            policy,
             summary: None,
-            violations: Vec::new(),
             required_errors: vec![Diagnostic::new("input", message.into())],
-            warnings: Vec::new(),
-            suggestions: None,
-            update_manifest: None,
-            duration: Duration::ZERO,
+            ..Self::completed(lockfile, policy, Summary::default())
         }
     }
 
@@ -151,17 +153,16 @@ impl RunReport {
     }
 }
 
+/// A threshold as text, such as `30 days`.
+pub fn age_text(days: Option<u64>) -> String {
+    days.map_or_else(|| "not set".to_string(), |days| format!("{days} days"))
+}
+
 fn print_policy(policy: &Policy, lockfile: &Path) {
     println!("Dependency age policy");
     println!("  Lockfile: {}", lockfile.display());
-    match policy.min_age_days {
-        Some(days) => println!("  Minimum age: {days} days"),
-        None => println!("  Minimum age: not set"),
-    }
-    match policy.max_age_days {
-        Some(days) => println!("  Maximum age: {days} days"),
-        None => println!("  Maximum age: not set"),
-    }
+    println!("  Minimum age: {}", age_text(policy.min_age_days));
+    println!("  Maximum age: {}", age_text(policy.max_age_days));
     if !policy.exempt.is_empty() {
         println!("  Exempt packages: {}", policy.exempt.join(", "));
     }
@@ -282,7 +283,7 @@ fn print_suggestions(outcomes: &[Outcome], manifest: Option<&str>) {
 
     if !suggested.is_empty() {
         println!(
-            "\nThese suggestions check the version requirements in Cargo.lock and your manifests. They do not run Cargo's resolver, so Cargo may reject them. The check skipped requirements marked \"unverified\". Build or test after applying each suggestion."
+            "\nThese suggestions check the version requirements of your manifests and locked crates. They do not run Cargo's resolver, so Cargo may reject them. The check skipped requirements marked \"unverified\". Build or test after applying each suggestion."
         );
     }
 }
