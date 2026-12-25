@@ -3,6 +3,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// Shadows `println!`, which panics when the reader closes the pipe early, as `head` does.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::{ErrorKind, Write};
+        if let Err(error) = writeln!(std::io::stdout(), $($arg)*)
+            && error.kind() != ErrorKind::BrokenPipe
+        {
+            panic!("Could not write to stdout: {error}");
+        }
+    }};
+}
+
 mod api;
 mod cache;
 mod lockfile;
@@ -11,45 +23,27 @@ mod policy;
 mod report;
 mod suggest;
 
-/// Caps on age arguments that keep chrono date arithmetic in range, and on the
-/// timeout that keeps `Instant` arithmetic in range.
+/// Caps that keep the `i64` casts, chrono durations and `Instant` arithmetic in range.
 const MAX_AGE_DAYS: u64 = 100_000;
 const MAX_CACHE_AGE_HOURS: u64 = 10_000_000;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verbosity {
-    Quiet,
-    Normal,
-    Verbose,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum OutputFormat {
-    #[default]
     Text,
     Json,
-}
-
-impl Verbosity {
-    fn shows_start(self) -> bool {
-        !matches!(self, Self::Quiet)
-    }
-
-    fn shows_progress(self) -> bool {
-        matches!(self, Self::Verbose)
-    }
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "cargo-oxidate",
+    bin_name = "cargo oxidate",
     version,
     about = "Check Cargo dependency freshness",
     after_help = "By default, confirmed missing publish dates are reported as violations. Use --exclude-missing to exclude them. Lookup failures remain errors."
 )]
 struct Cli {
-    /// Path to the Cargo.lock file
+    /// Path to the Cargo.lock file, inside the current directory
     #[arg(default_value = "Cargo.lock")]
     cargo_lock: PathBuf,
 
@@ -106,28 +100,12 @@ struct Cli {
     format: OutputFormat,
 }
 
-impl Cli {
-    fn verbosity(&self) -> Verbosity {
-        if self.quiet {
-            Verbosity::Quiet
-        } else if self.verbose {
-            Verbosity::Verbose
-        } else {
-            Verbosity::Normal
-        }
-    }
-}
-
 fn print_start(lockfile: &std::path::Path, policy: &report::Policy) {
-    let minimum_age = policy
-        .min_age_days
-        .map_or_else(|| "not set".to_string(), |days| format!("{days} days"));
-    let maximum_age = policy
-        .max_age_days
-        .map_or_else(|| "not set".to_string(), |days| format!("{days} days"));
     eprintln!(
-        "Checking dependency ages in {}. Minimum age is {minimum_age}. Maximum age is {maximum_age}.",
-        lockfile.display()
+        "Checking dependency ages in {}. Minimum age is {}. Maximum age is {}.",
+        lockfile.display(),
+        report::age_text(policy.min_age_days),
+        report::age_text(policy.max_age_days),
     );
 }
 
@@ -144,15 +122,13 @@ fn failed_report(
     report
 }
 
-fn record_cache_warnings(
-    report: &mut report::RunReport,
-    warnings: impl IntoIterator<Item = cache::CacheWarning>,
-) {
-    for warning in warnings {
-        report.warnings.push(report::Diagnostic {
-            path: Some(warning.path),
-            ..report::Diagnostic::new("cache", warning.message)
-        });
+/// Prints a cache warning and returns its report entry.
+fn cache_diagnostic(warning: cache::CacheWarning) -> report::Diagnostic {
+    let path = warning.path.display().to_string();
+    eprintln!("warning: {path}: {}", warning.message);
+    report::Diagnostic {
+        path: Some(path),
+        ..report::Diagnostic::new("cache", warning.message)
     }
 }
 
@@ -165,23 +141,16 @@ fn main() -> ExitCode {
         .collect();
     let cli = Cli::parse_from(args);
 
-    let verbosity = cli.verbosity();
     let suggestions_requested = cli.suggest_fix;
     let output_format = cli.format;
-    let mut report = run(cli, verbosity);
+    let mut report = run(cli);
     if suggestions_requested && report.suggestions.is_none() {
         report.suggestions = Some(Vec::new());
     }
     let exit_code = report.exit_code();
     match output_format {
         OutputFormat::Text => report::print_report(&report),
-        OutputFormat::Json => match report::render_json(&report) {
-            Ok(json) => println!("{json}"),
-            Err(error) => {
-                eprintln!("error: Could not render JSON report: {error}");
-                return ExitCode::from(2);
-            }
-        },
+        OutputFormat::Json => println!("{}", report::render_json(&report)),
     }
     ExitCode::from(exit_code)
 }
@@ -192,9 +161,8 @@ fn check_packages<T: api::Transport>(
     packages: &[lockfile::Package],
     supplied_lockfile: PathBuf,
     now: chrono::DateTime<chrono::Utc>,
-    mut on_check: Option<&mut dyn FnMut(&lockfile::Package)>,
+    verbose: bool,
 ) -> report::RunReport {
-    let started = Instant::now();
     let mut report = report::RunReport::completed(
         supplied_lockfile,
         freshness_policy.report_policy().clone(),
@@ -218,8 +186,8 @@ fn check_packages<T: api::Transport>(
             continue;
         }
 
-        if let Some(on_check) = on_check.as_mut() {
-            on_check(pkg);
+        if verbose {
+            eprintln!("Checking {}@{}", pkg.name, pkg.version);
         }
 
         match client.fetch_publish_date(&pkg.name, &pkg.version) {
@@ -244,14 +212,13 @@ fn check_packages<T: api::Transport>(
                 report.required_errors.push(report::Diagnostic {
                     package: Some(pkg.name.clone()),
                     version: Some(pkg.version.clone()),
-                    retryable: matches!(error, api::FetchError::Retryable(_)),
+                    retryable: Some(matches!(error, api::FetchError::Retryable(_))),
                     ..report::Diagnostic::new("lookup", error.to_string())
                 });
             }
         }
     }
 
-    report.duration = started.elapsed();
     report
 }
 
@@ -269,7 +236,7 @@ fn unavailable_warning(outcome: &suggest::Outcome) -> Option<report::Diagnostic>
     })
 }
 
-fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
+fn run(cli: Cli) -> report::RunReport {
     let started = Instant::now();
     let supplied_lockfile = cli.cargo_lock.clone();
     let report_policy = report::Policy::new(
@@ -316,30 +283,22 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         cli.cache_path.as_deref(),
         cli.cache_max_age_hours,
     );
-    let initial_cache_warning = client.take_cache_warning();
-    if let Some(warning) = &initial_cache_warning {
-        eprintln!("warning: {}: {}", warning.path.display(), warning.message);
-    }
+    let cache_load_warning = client.take_cache_warning().map(cache_diagnostic);
 
-    if verbosity.shows_start() {
+    if !cli.quiet {
         print_start(&loaded_lockfile.path, freshness_policy.report_policy());
     }
 
     let now = chrono::Utc::now();
-    let mut print_check_progress = |pkg: &lockfile::Package| {
-        if verbosity.shows_progress() {
-            eprintln!("Checking {}@{}", pkg.name, pkg.version);
-        }
-    };
     let mut report = check_packages(
         &mut client,
         &freshness_policy,
         &packages,
         supplied_lockfile,
         now,
-        Some(&mut print_check_progress),
+        cli.verbose,
     );
-    record_cache_warnings(&mut report, initial_cache_warning);
+    report.warnings.extend(cache_load_warning);
 
     let has_too_new = report
         .violations
@@ -357,7 +316,7 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         }
 
         let mut print_suggestion_progress = |progress: suggest::SuggestionProgress| {
-            if verbosity.shows_progress() {
+            if cli.verbose {
                 eprintln!(
                     "Checking suggestion [{}/{}] {}",
                     progress.current, progress.total, progress.package
@@ -384,10 +343,9 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         report.suggestions = Some(outcomes);
     }
 
-    if let Some(warning) = client.finish() {
-        eprintln!("warning: {}: {}", warning.path.display(), warning.message);
-        record_cache_warnings(&mut report, [warning]);
-    }
+    report
+        .warnings
+        .extend(client.finish().map(cache_diagnostic));
     report.duration = started.elapsed();
 
     report

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// A package or dependency edge. `source` is the origin as `cargo_lock::SourceId`'s
+/// A dependency edge. `source` is the origin as `cargo_lock::SourceId`'s
 /// canonical string, so same-name, same-version packages from different origins differ.
 pub struct PackageRef {
     pub name: String,
@@ -61,17 +61,13 @@ pub fn load(path: &Path, working_dir: &Path) -> Result<LoadedLockfile> {
 
     if !canonical.starts_with(&canonical_working_dir) {
         anyhow::bail!(
-            "Cargo.lock path escapes the working directory: {}",
+            "Cargo.lock is outside the current directory. Run from the workspace root: {}",
             path.display()
         );
     }
 
     let lockfile = cargo_lock::Lockfile::load(&canonical)
-        .context(format!(
-            "Could not load lockfile at {}",
-            canonical.display()
-        ))
-        .context("Failed to parse Cargo.lock")?;
+        .with_context(|| format!("Could not load lockfile at {}", canonical.display()))?;
 
     if lockfile.packages.is_empty() && lockfile.root.is_none() {
         anyhow::bail!("Cargo.lock has no packages: {}", path.display());
@@ -190,7 +186,7 @@ source = "registry+https://example.com/index"
     }
 
     #[test]
-    fn non_registry_packages_are_kept_with_the_flag_set_and_their_sources() {
+    fn packages_from_every_source_are_kept_and_only_crates_io_ones_are_registry() {
         let packages = load_packages(
             &[
                 registry_entry("serde", "1.0.0"),
@@ -406,6 +402,7 @@ source = "registry+https://example.com/index"
 
         let result = load(Path::new("Cargo.lock"), working_dir.path());
 
-        assert!(result.is_err());
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("is not a regular file"), "{error}");
     }
 }

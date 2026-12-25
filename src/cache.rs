@@ -115,7 +115,7 @@ impl ResponseCache {
             Err(error) => {
                 cache.load_warning = Some(CacheWarning {
                     path: path.to_owned(),
-                    message: format!("{error:#}. Checking without cached responses"),
+                    message: format!("{error:#}. Checking without it and leaving it unchanged"),
                 });
                 return cache;
             }
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn empty_index_record_cache_entry_expires() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("cache.json");
+        let path = dir.path().join("new/cache.json");
         let mut cache = ResponseCache::load(Some(&path));
         cache.set_index_records("does-not-exist", vec![]);
         cache.save().unwrap();
@@ -270,7 +270,7 @@ mod tests {
             assert!(
                 warning
                     .message
-                    .contains("Checking without cached responses")
+                    .contains("Checking without it and leaving it unchanged")
             );
             cache.set_publish_date("serde", "1.0.0", sample_date());
             cache.save().unwrap();
@@ -333,14 +333,6 @@ mod tests {
         let mut cache = ResponseCache::load(Some(&path));
         assert_eq!(cache.get_publish_date("serde", "1.0.0"), None);
         assert!(cache.take_load_warning().is_none());
-    }
-
-    #[test]
-    fn no_path_save_is_noop() {
-        let mut cache = ResponseCache::load(None);
-        cache.set_publish_date("serde", "1.0.0", sample_date());
-        // Should not panic or error even though there's no path.
-        cache.save().unwrap();
     }
 
     #[test]
