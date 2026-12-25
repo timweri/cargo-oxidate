@@ -63,13 +63,14 @@ fn blocker_falls_back_when_no_single_constraint_blocks_all_candidates() {
     // The block is a genuine combination, so the first constraint that
     // rejects the newest candidate is reported.
     assert_blocked(
-        walked(&[("1.4.0", 5), ("1.2.0", 20)], &["<=1.3", ">=1.4"]),
+        walked(&[("1.4.0", 5), ("1.2.0", 20)], &["^1", "<=1.3", ">=1.4"]),
         "1.4.0",
         "<=1.3",
     );
 }
 
 #[test]
-fn no_compliant_version_when_candidates_empty() {
-    assert_eq!(walked(&[], &["^1.0"]), OutcomeKind::NoEligibleDowngrade);
+fn no_candidate_means_no_downgrade_and_no_dependent_lookups() {
+    let result = walk(&[], || unreachable!("gathering may need index requests"));
+    assert_eq!(result, OutcomeKind::NoEligibleDowngrade);
 }

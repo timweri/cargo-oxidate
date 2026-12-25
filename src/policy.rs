@@ -141,22 +141,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_publish_date_is_unknown_by_default() {
-        let now = Utc::now();
-        let policy = FreshnessPolicy::new(&Policy::new(Some(7), None, false, vec![])).unwrap();
+    fn missing_publish_date_is_a_violation_unless_excluded() {
+        let decide = |exclude_missing| {
+            FreshnessPolicy::new(&Policy::new(Some(7), None, exclude_missing, vec![]))
+                .unwrap()
+                .evaluate(None, Utc::now())
+        };
 
         assert!(matches!(
-            policy.evaluate(None, now),
+            decide(false),
             Decision::Violation(ViolationKind::MissingPublishDate { .. })
         ));
-    }
-
-    #[test]
-    fn exclude_missing_suppresses_unknown() {
-        let now = Utc::now();
-        let policy = FreshnessPolicy::new(&Policy::new(Some(7), None, true, vec![])).unwrap();
-
-        assert_eq!(policy.evaluate(None, now), Decision::ExcludedMissing);
+        assert_eq!(decide(true), Decision::ExcludedMissing);
     }
 
     #[test]

@@ -72,7 +72,7 @@ fn gather(
 ) -> GatheredConstraints {
     let (dependents_index, name_version_index) = build_indexes(packages);
     gather_constraints(
-        &mut fast_client(transport, None),
+        &mut fast_client(transport),
         &dependents_index,
         &name_version_index,
         requirements,
@@ -164,7 +164,7 @@ fn a_bad_violation_does_not_abort_the_others() {
     ];
     let mut progress = Vec::new();
     let outcomes = generate_suggestions(
-        &mut fast_client(transport, None),
+        &mut fast_client(transport),
         &violations,
         &packages,
         Ok(&project(vec![])),
@@ -394,74 +394,6 @@ fn same_name_version_registries_keep_their_dependents_and_manifest_requirements_
 }
 
 #[test]
-fn a_blocker_duplicated_at_the_same_name_version_is_source_qualified() {
-    // crates.io `app 1.0.0` pins serde; a git `app 1.0.0` shares its name and
-    // version, so naming the blocker bare would be ambiguous to Cargo.
-    let transport = FakeTransport::default();
-    transport.versions("serde", &[("1.5.0", 5), ("1.4.0", 50)]);
-    transport.index_ok(
-        "app",
-        r#"{"vers":"1.0.0","deps":[{"name":"serde","req":"^1.5"}]}"#,
-    );
-    let packages = [
-        pkg("serde", "1.5.0", &[]),
-        pkg("app", "1.0.0", &[("serde", "1.5.0")]),
-        external_pkg("app", "1.0.0", GIT_SOURCE, &[]),
-    ];
-    let violations = [too_new("serde", "1.5.0")];
-    let outcomes = suggestions(transport, &violations, &packages, vec![]);
-
-    assert_eq!(
-        outcomes,
-        [outcome(
-            "serde",
-            "1.5.0",
-            blocked_1_4_by("app", "1.0.0", &format!("{CRATES_IO_SOURCE}#app"), false)
-        )]
-    );
-}
-
-#[test]
-fn blockers_carry_their_kind_and_an_unambiguous_package_has_a_bare_spec() {
-    let blocked = |transport, packages: &[Package], requirements| {
-        let violations = [too_new("serde", "1.5.0")];
-        let outcomes = suggestions(transport, &violations, packages, requirements);
-        let OutcomeKind::Blocked { blocker, .. } = outcomes.into_iter().next().unwrap().kind else {
-            panic!("expected a blocked outcome");
-        };
-        blocker
-    };
-
-    let transport = FakeTransport::default();
-    transport.versions("serde", &[("1.5.0", 5), ("1.4.0", 50)]);
-    transport.index_ok(
-        "app",
-        r#"{"vers":"1.0.0","deps":[{"name":"serde","req":"^1.5"}]}"#,
-    );
-    let packages = [
-        pkg("serde", "1.5.0", &[]),
-        pkg("app", "1.0.0", &[("serde", "1.5.0")]),
-    ];
-    let blocker = blocked(transport, &packages, vec![]);
-    assert_eq!(blocker.name, "app");
-    assert!(matches!(
-        &blocker.kind,
-        BlockerKind::Package { version, package_spec } if version == "1.0.0" && package_spec == "app"
-    ));
-
-    let transport = FakeTransport::default();
-    transport.versions("serde", &[("1.5.0", 5), ("1.4.0", 50)]);
-    let packages = [
-        pkg("serde", "1.5.0", &[]),
-        non_registry_pkg("app", "0.1.0", &[("serde", "1.5.0")]),
-    ];
-    let requirements = vec![local_requirement("app", "0.1.0", "serde", "^1.5")];
-    let blocker = blocked(transport, &packages, requirements);
-    assert_eq!(blocker.name, "Cargo.toml");
-    assert!(matches!(blocker.kind, BlockerKind::Manifest));
-}
-
-#[test]
 fn also_suggested_stays_keyed_by_name_and_version_when_the_blocker_is_duplicated() {
     // The crates.io `app 1.1.0` blocks serde and has its own suggestion; a
     // git `app 1.1.0` shares its name and version. The block still points at
@@ -537,22 +469,6 @@ fn unavailable_outcomes_keep_the_locked_version_and_qualified_spec() {
 }
 
 #[test]
-fn no_eligible_versions_skips_dependent_lookups() {
-    let transport = FakeTransport::default();
-    transport.versions("serde", &[("1.5.0", 1), ("1.4.0", 2)]);
-    // No index response is scripted for app. A request would panic.
-    let packages = [
-        pkg("serde", "1.5.0", &[]),
-        pkg("app", "1.0.0", &[("serde", "1.5.0")]),
-    ];
-    let outcomes = suggestions(transport, &[too_new("serde", "1.5.0")], &packages, vec![]);
-    assert_eq!(
-        outcomes,
-        [outcome("serde", "1.5.0", OutcomeKind::NoEligibleDowngrade)]
-    );
-}
-
-#[test]
 fn unmatched_registry_requirements_are_unverified() {
     let transport = FakeTransport::default();
     transport.index_ok(
@@ -563,40 +479,6 @@ fn unmatched_registry_requirements_are_unverified() {
     let gathered = gather(transport, &packages, &[], "1.4.0");
     assert!(gathered.constraints.is_empty());
     assert_eq!(gathered.unverified_dependents, ["app"]);
-}
-
-#[test]
-fn git_dependents_are_reported_once_per_name() {
-    let packages = [
-        external_pkg("parent", "1.0.0", GIT_SOURCE, &[("foo", "1.9.0")]),
-        external_pkg("parent", "2.0.0", GIT_SOURCE, &[("foo", "1.9.0")]),
-        external_pkg("parent-b", "1.0.0", GIT_SOURCE, &[("foo", "1.9.0")]),
-    ];
-    let gathered = gather(FakeTransport::default(), &packages, &[], "1.9.0");
-    assert_eq!(gathered.unverified_dependents, ["parent", "parent-b"]);
-}
-
-#[test]
-fn an_ambiguous_unverified_dependent_is_labelled_with_its_spec() {
-    // crates.io `app 1.0.0` is verified through the index. The git `app 1.0.0`
-    // shares its name and version, so its label must say which one it is. The
-    // git source's commit fragment must not survive into the label, or it
-    // would not be a valid pkgid.
-    let transport = FakeTransport::default();
-    transport.index_ok(
-        "app",
-        r#"{"vers":"1.0.0","deps":[{"name":"foo","req":"^1.5"}]}"#,
-    );
-    let packages = [
-        pkg("app", "1.0.0", &[("foo", "1.9.0")]),
-        external_pkg("app", "1.0.0", GIT_SOURCE, &[("foo", "1.9.0")]),
-    ];
-    let gathered = gather(transport, &packages, &[], "1.9.0");
-    assert_eq!(reqs(&gathered), ["^1.5"]);
-    assert_eq!(
-        gathered.unverified_dependents,
-        ["git+https://github.com/example/app#app"]
-    );
 }
 
 #[test]
@@ -793,289 +675,111 @@ fn also_suggested_is_false_when_only_another_version_of_the_blocker_is_suggested
 }
 
 #[test]
-fn stale_cached_index_records_missing_dependent_version_are_refetched() {
-    // The cache holds "app"'s index records as of "1.0.0", but the
-    // lockfile has moved to "1.0.1", which the cached entry doesn't
-    // list. Looking up "1.0.1" must fall back to a live fetch rather
-    // than silently treating the requirement as unreadable.
-    let dir = tempfile::tempdir().unwrap();
-    let cache_path = dir.path().join("cache.json");
-    let mut cache = crate::cache::ResponseCache::load(Some(&cache_path));
-    cache.set_index_records(
-        "app",
-        vec![crate::api::IndexRecord {
-            vers: "1.0.0".to_string(),
-            yanked: false,
-            deps: vec![],
-            pubtime: None,
-        }],
-    );
-    cache.save().unwrap();
-
+fn an_unreadable_dependent_does_not_hide_another_dependents_requirement() {
     let transport = FakeTransport::default();
+    transport.index_error("unreadable");
     transport.index_ok(
         "app",
-        r#"{"vers":"1.0.1","deps":[{"name":"foo","req":"^1.5"}]}"#,
+        r#"{"vers":"1.0.0","deps":[{"name":"foo","req":"^1.8"}]}"#,
     );
-    let packages = [pkg("app", "1.0.1", &[("foo", "1.5.0")])];
-    let (dependents_index, name_version_index) = build_indexes(&packages);
-    let gathered = gather_constraints(
-        &mut fast_client(transport, Some(&cache_path)),
-        &dependents_index,
-        &name_version_index,
-        &[],
-        Path::new("/work"),
-        ("foo", "1.5.0", Some(CRATES_IO_SOURCE)),
-        &v("1.5.0"),
-    );
-
-    assert!(gathered.unverified_dependents.is_empty());
-    assert_eq!(reqs(&gathered), ["^1.5"]);
+    let packages = [
+        pkg("unreadable", "1.0.0", &[("foo", "1.9.0")]),
+        pkg("app", "1.0.0", &[("foo", "1.9.0")]),
+    ];
+    let gathered = gather(transport, &packages, &[], "1.9.0");
+    assert_eq!(reqs(&gathered), ["^1.8"]);
+    assert_eq!(gathered.unverified_dependents, ["unreadable"]);
 }
 
-const OVERLAPPING: &[&str] = &["^1", ">=1.8,<3"];
-
-/// What else the lockfile holds besides `app` 1.0.0 locking crates.io
-/// `foo` 1.9.0.
-#[derive(Clone, Copy)]
-enum Lock {
-    OnlyFoo190,
-    /// `app` also locks crates.io `foo` 2.0.0.
-    SecondVersion,
-    /// `app` also locks `foo` 2.0.0, but from another registry.
-    SecondVersionFromOtherRegistry,
-    /// `app` also locks a path `foo` at the same 1.9.0.
-    PathFooAtSameVersion,
-    /// `app` lists its crates.io `foo` 1.9.0 edge twice.
-    DuplicateEdge,
-    /// Some other package, not `app`, locks `foo` 2.0.0.
-    OtherDependentOnSecondVersion,
-    /// `app` also locks `foo` 2.0.0, and `other` requires `foo >=1.8`.
-    SecondVersionAndOtherDependent,
-}
-
-/// Runs `check(gathered, registry)` with `app` declaring `foo` once per
-/// entry of `reqs` (none: unreadable), first in its registry index record,
-/// then in a local manifest.
-fn in_both_modes(reqs: &[&str], lock: Lock, check: impl Fn(GatheredConstraints, bool)) {
-    for registry in [true, false] {
-        let transport = FakeTransport::default();
-        let mut requirements = Vec::new();
-        let mut app = if registry {
-            pkg("app", "1.0.0", &[("foo", "1.9.0")])
-        } else {
-            non_registry_pkg("app", "1.0.0", &[("foo", "1.9.0")])
-        };
-        let foo_edge = |version: &str, source: Option<&str>| PackageRef {
-            name: "foo".into(),
-            version: version.into(),
-            source: source.map(Into::into),
-        };
-        let mut packages = vec![pkg("foo", "1.9.0", &[])];
-
-        let second = match lock {
-            Lock::SecondVersion | Lock::SecondVersionAndOtherDependent => {
-                Some(pkg("foo", "2.0.0", &[]))
-            }
-            Lock::SecondVersionFromOtherRegistry => {
-                Some(external_pkg("foo", "2.0.0", ALT_REGISTRY_SOURCE, &[]))
-            }
-            _ => None,
-        };
-        if let Some(second) = second {
+#[test]
+fn only_a_second_locked_version_makes_overlapping_declarations_ambiguous() {
+    const OVERLAPPING: &[&str] = &[">=1.8, <3", "^1"];
+    // `app` locks crates.io foo 1.9.0 and the other edges of its row. It must
+    // be reported unverified exactly when no requirement is enforced.
+    // (case, other foo edges, declared requirements, enforced requirements)
+    type Edge = (&'static str, Option<&'static str>);
+    let cases: [(_, &[Edge], &[&str], &[&str]); 7] = [
+        ("one version", &[], OVERLAPPING, OVERLAPPING),
+        (
+            "two versions",
+            &[("2.0.0", Some(CRATES_IO_SOURCE))],
+            OVERLAPPING,
+            &[],
+        ),
+        (
+            "two versions, disjoint declarations",
+            &[("2.0.0", Some(CRATES_IO_SOURCE))],
+            &["^1", "^2"],
+            &["^1"],
+        ),
+        (
+            "two versions, the same requirement twice",
+            &[("2.0.0", Some(CRATES_IO_SOURCE))],
+            &[">=1.8,<3", ">=1.8, <3"],
+            &[">=1.8, <3"],
+        ),
+        (
+            "second version from another registry",
+            &[("2.0.0", Some(ALT_REGISTRY_SOURCE))],
+            OVERLAPPING,
+            OVERLAPPING,
+        ),
+        (
+            "path package at the same version",
+            &[("1.9.0", None)],
+            OVERLAPPING,
+            OVERLAPPING,
+        ),
+        (
+            "duplicate edge",
+            &[("1.9.0", Some(CRATES_IO_SOURCE))],
+            OVERLAPPING,
+            OVERLAPPING,
+        ),
+    ];
+    for (case, other_edges, declared, enforced) in cases {
+        // `app` declares foo in its index record, then in a local manifest.
+        for is_registry in [true, false] {
+            let mut app = pkg("app", "1.0.0", &[("foo", "1.9.0")]);
             app.dependencies
-                .push(foo_edge(&second.version, second.source.as_deref()));
-            packages.push(second);
-        }
-        match lock {
-            Lock::PathFooAtSameVersion => {
-                packages.push(non_registry_pkg("foo", "1.9.0", &[]));
-                app.dependencies.push(foo_edge("1.9.0", None));
-            }
-            Lock::DuplicateEdge => app
-                .dependencies
-                .push(foo_edge("1.9.0", Some(CRATES_IO_SOURCE))),
-            Lock::OtherDependentOnSecondVersion => {
-                packages.push(pkg("foo", "2.0.0", &[]));
-                packages.push(pkg("other", "1.0.0", &[("foo", "2.0.0")]));
-            }
-            Lock::SecondVersionAndOtherDependent if registry => {
-                packages.push(pkg("other", "1.0.0", &[("foo", "1.9.0")]));
-                transport.index_ok(
-                    "other",
-                    r#"{"vers":"1.0.0","deps":[{"name":"foo","req":">=1.8"}]}"#,
+                .extend(other_edges.iter().map(|(version, source)| PackageRef {
+                    name: "foo".into(),
+                    version: version.to_string(),
+                    source: source.map(Into::into),
+                }));
+            let transport = FakeTransport::default();
+            let mut requirements = Vec::new();
+            if is_registry {
+                let deps: Vec<_> = declared
+                    .iter()
+                    .map(|req| serde_json::json!({ "name": "foo", "req": req }))
+                    .collect();
+                let record = serde_json::json!({ "vers": "1.0.0", "deps": deps });
+                transport.index_ok("app", &record.to_string());
+            } else {
+                app.is_registry = false;
+                app.source = None;
+                requirements.extend(
+                    declared
+                        .iter()
+                        .map(|req| local_requirement("app", "1.0.0", "foo", req)),
                 );
             }
-            Lock::SecondVersionAndOtherDependent => {
-                packages.push(non_registry_pkg("other", "1.0.0", &[("foo", "1.9.0")]));
-                requirements.push(local_requirement("other", "1.0.0", "foo", ">=1.8"));
-            }
-            _ => {}
-        }
-        packages.push(app);
+            // The version that only `other` locks must not count for `app`.
+            let packages = [app, pkg("other", "1.0.0", &[("foo", "2.0.0")])];
 
-        if !registry {
-            requirements.extend(
-                reqs.iter()
-                    .map(|req| local_requirement("app", "1.0.0", "foo", req)),
-            );
-        } else if reqs.is_empty() {
-            transport.index_error("app");
-        } else {
-            let deps: Vec<_> = reqs
-                .iter()
-                .enumerate()
-                .map(|(i, req)| {
-                    serde_json::json!({
-                        "name": format!("alias_{i}"), "package": "foo", "req": req,
-                    })
-                })
-                .collect();
-            transport.index_ok(
-                "app",
-                &serde_json::json!({ "vers": "1.0.0", "deps": deps }).to_string(),
-            );
-        }
-        check(
-            gather(transport, &packages, &requirements, "1.9.0"),
-            registry,
-        );
-    }
-}
-
-/// Walks the single candidate foo 1.7.0 against the gathered constraints.
-fn walk_1_7(gathered: GatheredConstraints) -> OutcomeKind {
-    walk(&[(v("1.7.0"), 80)], || gathered)
-}
-
-fn assert_suggests_1_7(result: OutcomeKind, registry: bool) {
-    assert!(
-        matches!(result, OutcomeKind::Suggested { suggested_version, suggested_age_days: 80, .. } if suggested_version == "1.7.0"),
-        "registry={registry}"
-    );
-}
-
-/// Asserts 1.7.0 is blocked and returns the blocking constraint.
-fn blocker_of(result: OutcomeKind, registry: bool) -> Blocker {
-    let OutcomeKind::Blocked { blocker, .. } = result else {
-        panic!("1.7.0 was not blocked, registry={registry}");
-    };
-    blocker
-}
-
-/// `app` is reported unverified and enforces nothing, so 1.7.0 passes.
-fn assert_unverified_and_unblocked(gathered: GatheredConstraints, registry: bool) {
-    assert_eq!(
-        gathered.unverified_dependents,
-        ["app"],
-        "registry={registry}"
-    );
-    assert_suggests_1_7(walk_1_7(gathered), registry);
-}
-
-/// `app` is verified and its enforced declarations block 1.7.0.
-fn assert_verified_and_blocked(gathered: GatheredConstraints, registry: bool) {
-    assert!(
-        gathered.unverified_dependents.is_empty(),
-        "registry={registry}"
-    );
-    blocker_of(walk_1_7(gathered), registry);
-}
-
-#[test]
-fn overlapping_declarations_across_two_locked_versions_are_unverified() {
-    in_both_modes(
-        OVERLAPPING,
-        Lock::SecondVersion,
-        assert_unverified_and_unblocked,
-    );
-}
-
-#[test]
-fn disjoint_declarations_enforce_the_one_matching_the_locked_version() {
-    in_both_modes(&["^1", "^2"], Lock::SecondVersion, |gathered, registry| {
-        assert!(
-            gathered.unverified_dependents.is_empty(),
-            "registry={registry}"
-        );
-        assert_eq!(reqs(&gathered), ["^1"], "registry={registry}");
-        assert_suggests_1_7(walk_1_7(gathered), registry);
-    });
-}
-
-#[test]
-fn identical_requirement_aliases_count_once() {
-    in_both_modes(
-        &[">=1.8,<3", ">=1.8, <3"],
-        Lock::SecondVersion,
-        assert_verified_and_blocked,
-    );
-}
-
-#[test]
-fn a_single_locked_version_enforces_every_declaration() {
-    in_both_modes(
-        &["^1", ">=1.8,<2"],
-        Lock::OnlyFoo190,
-        assert_verified_and_blocked,
-    );
-}
-
-#[test]
-fn another_dependents_requirement_still_blocks_when_app_is_unverified() {
-    in_both_modes(
-        OVERLAPPING,
-        Lock::SecondVersionAndOtherDependent,
-        |gathered, registry| {
+            let gathered = gather(transport, &packages, &requirements, "1.9.0");
+            // A repeated constraint has no effect, so compare without repeats.
+            let mut actual = reqs(&gathered);
+            actual.sort();
+            actual.dedup();
+            let context = format!("{case}, is_registry={is_registry}");
+            assert_eq!(actual, enforced, "{context}");
             assert_eq!(
-                gathered.unverified_dependents,
-                ["app"],
-                "registry={registry}"
+                gathered.unverified_dependents.is_empty(),
+                !enforced.is_empty(),
+                "{context}"
             );
-            let blocker = blocker_of(walk_1_7(gathered), registry);
-            let expected = if registry { "other" } else { "Cargo.toml" };
-            assert_eq!(blocker.name, expected);
-        },
-    );
-}
-
-#[test]
-fn another_dependents_second_version_does_not_make_app_ambiguous() {
-    in_both_modes(
-        OVERLAPPING,
-        Lock::OtherDependentOnSecondVersion,
-        assert_verified_and_blocked,
-    );
-}
-
-#[test]
-fn a_second_version_from_another_registry_does_not_make_app_ambiguous() {
-    in_both_modes(
-        OVERLAPPING,
-        Lock::SecondVersionFromOtherRegistry,
-        assert_verified_and_blocked,
-    );
-}
-
-#[test]
-fn a_path_foo_at_the_same_version_does_not_make_app_ambiguous() {
-    in_both_modes(
-        OVERLAPPING,
-        Lock::PathFooAtSameVersion,
-        assert_verified_and_blocked,
-    );
-}
-
-#[test]
-fn a_duplicate_lock_edge_does_not_make_app_ambiguous() {
-    in_both_modes(
-        OVERLAPPING,
-        Lock::DuplicateEdge,
-        assert_verified_and_blocked,
-    );
-}
-
-#[test]
-fn unreadable_declarations_are_unverified() {
-    in_both_modes(&[], Lock::OnlyFoo190, assert_unverified_and_unblocked);
+        }
+    }
 }

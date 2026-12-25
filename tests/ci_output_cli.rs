@@ -40,13 +40,9 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 fn run(project: &TempDir, cache: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(BIN)
         .current_dir(project.path())
+        .env("CARGO_OXIDATE_CACHE_PATH", cache)
         .args(args)
-        .args([
-            "--min-age-days",
-            "30",
-            "--cache-path",
-            cache.to_str().unwrap(),
-        ])
+        .args(["--min-age-days", "30"])
         .output()
         .unwrap()
 }
@@ -100,16 +96,11 @@ fn quiet_hides_start_and_verbose_shows_each_checked_package() {
 
 #[test]
 fn required_errors_stay_on_stderr_in_default_and_quiet_modes() {
-    let project = tempfile::tempdir().unwrap();
+    let (project, cache) = fixture();
     fs::write(project.path().join("Cargo.lock"), "this is not a lockfile").unwrap();
 
     for args in [&[][..], &["--quiet"][..]] {
-        let output = Command::new(BIN)
-            .current_dir(project.path())
-            .args(args)
-            .args(["--min-age-days", "30"])
-            .output()
-            .unwrap();
+        let output = run(&project, &cache, args);
 
         assert_eq!(output.status.code(), Some(2), "args: {args:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
@@ -133,7 +124,7 @@ fn required_errors_stay_on_stderr_in_default_and_quiet_modes() {
 
 #[test]
 fn optional_warnings_stay_on_stderr_in_default_and_quiet_modes() {
-    let project = tempfile::tempdir().unwrap();
+    let (project, cache) = fixture();
     fs::write(
         project.path().join("Cargo.lock"),
         r#"version = 4
@@ -144,20 +135,9 @@ version = "1.0.0"
 "#,
     )
     .unwrap();
-    let cache = project.path().join("responses.json");
+    fs::write(&cache, "not JSON").unwrap();
     for args in [&[][..], &["--quiet"][..]] {
-        fs::write(&cache, "not JSON").unwrap();
-        let output = Command::new(BIN)
-            .current_dir(project.path())
-            .args(args)
-            .args([
-                "--min-age-days",
-                "30",
-                "--cache-path",
-                cache.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+        let output = run(&project, &cache, args);
 
         assert_eq!(
             output.status.code(),
@@ -284,20 +264,30 @@ fn json_is_one_document_with_the_same_violation_in_direct_and_cargo_forms() {
         &["--format", "json"][..],
         &["oxidate", "--format", "json"][..],
     ] {
-        let output = run(&project, &cache, args);
+        let args = [args, &["--exclude-missing", "--exempt", "other,more"]].concat();
+        let output = run(&project, &cache, &args);
         assert_eq!(output.status.code(), Some(1));
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.ends_with('\n'));
         let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(report["schema_version"], 2);
-        assert!(report["summary"].get("not_checked_packages").is_none());
+        assert_eq!(report["lockfile"], "Cargo.lock");
+        assert_eq!(
+            report["policy"],
+            json!({
+                "min_age_days": 30,
+                "max_age_days": null,
+                "exclude_missing": true,
+                "exempt": ["more", "other"],
+            })
+        );
         assert_eq!(report["status"], "violations");
         assert_eq!(report["summary"]["total_packages"], 1);
         assert_eq!(report["summary"]["violations"], 1);
         assert_eq!(report["violations"][0]["kind"], "too_new");
         assert!(report["warnings"].is_array());
         assert!(report["errors"].is_array());
-        assert!(report["suggestions"].is_null());
+        assert_eq!(report.get("suggestions"), Some(&json!(null)));
     }
 }
 
@@ -355,12 +345,8 @@ fn closed_pipes_do_not_change_the_exit_code() {
 
 #[test]
 fn invalid_format_is_left_to_clap() {
-    let project = tempfile::tempdir().unwrap();
-    let output = Command::new(BIN)
-        .current_dir(project.path())
-        .args(["--format", "yaml", "--min-age-days", "30"])
-        .output()
-        .unwrap();
+    let (project, cache) = fixture();
+    let output = run(&project, &cache, &["--format", "yaml"]);
 
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
