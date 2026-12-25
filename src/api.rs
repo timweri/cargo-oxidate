@@ -41,6 +41,7 @@ pub struct IndexRecord {
     pub yanked: bool,
     #[serde(default)]
     pub deps: Vec<IndexDep>,
+    pub pubtime: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -317,6 +318,16 @@ impl<T: Transport> CratesIoClient<T> {
             return Ok(Some(date));
         }
 
+        // The index has no rate limit. The slower API has the last word when
+        // the index fails, lags behind or has no date for this version.
+        if let Ok(records) = self.fetch_index_record_uncached(name)
+            && let Some(record) = records.iter().find(|r| r.vers == version)
+            && let Some(date) = record.pubtime
+        {
+            self.cache.set_publish_date(name, version, date);
+            return Ok(Some(date));
+        }
+
         let result = self.with_retry(|client| {
             let result = client.fetch_publish_date_uncached(name, version)?;
             if let Some(date) = result {
@@ -440,7 +451,14 @@ pub(crate) mod test_support {
             let queued = responses
                 .get_mut(url)
                 .and_then(|q| q.pop_front())
-                .unwrap_or_else(|| panic!("no scripted response left for {url}"));
+                .unwrap_or_else(|| {
+                    // Dates fall back to the API for a crate the index does not have.
+                    assert!(
+                        url.starts_with("https://index.crates.io/"),
+                        "no scripted response left for {url}"
+                    );
+                    ScriptedResponse::Http(404, String::new())
+                });
 
             match queued {
                 ScriptedResponse::Http(status, body) => Ok(HttpResponse {
@@ -493,6 +511,7 @@ mod tests {
             vers: vers.to_string(),
             yanked: false,
             deps: vec![],
+            pubtime: None,
         }
     }
 
@@ -551,7 +570,7 @@ mod tests {
             let mut client = fast_client(transport);
             let result = client.fetch_publish_date("serde", "1.0.0").unwrap();
             assert!(result.is_some());
-            assert_eq!(client.transport.call_count(), 2);
+            assert_eq!(client.transport.call_count(), 3);
         }
     }
 
@@ -568,7 +587,51 @@ mod tests {
             let mut client = fast_client(transport);
             let result = client.fetch_publish_date("serde", "1.0.0");
             assert!(matches!(result, Err(FetchError::Permanent(_))));
-            assert_eq!(client.transport.call_count(), 1);
+            assert_eq!(client.transport.call_count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_date_from_the_index_needs_no_api_request() {
+        let transport = FakeTransport::default();
+        transport.push(
+            &index_url("serde"),
+            ScriptedResponse::Http(
+                200,
+                r#"{"vers":"1.0.0","yanked":true,"pubtime":"2020-01-01T00:00:00Z"}"#.into(),
+            ),
+        );
+
+        let mut client = fast_client(transport);
+        for _ in 0..2 {
+            let date = client.fetch_publish_date("serde", "1.0.0").unwrap();
+            assert_eq!(date, Some("2020-01-01T00:00:00Z".parse().unwrap()));
+        }
+        assert_eq!(client.transport.call_count(), 1);
+    }
+
+    #[test]
+    fn an_index_without_the_date_falls_back_to_the_api() {
+        let responses = [
+            ScriptedResponse::Error,
+            ScriptedResponse::Http(200, "not json".into()),
+            ScriptedResponse::Http(200, r#"{"vers":"1.0.0"}"#.into()),
+            ScriptedResponse::Http(
+                200,
+                r#"{"vers":"0.9.0","pubtime":"2019-01-01T00:00:00Z"}"#.into(),
+            ),
+        ];
+        for response in responses {
+            let transport = FakeTransport::default();
+            transport.push(&index_url("serde"), response);
+            transport.push(
+                &version_url("serde", "1.0.0"),
+                ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
+            );
+
+            let mut client = fast_client(transport);
+            let date = client.fetch_publish_date("serde", "1.0.0").unwrap();
+            assert_eq!(date, Some("2020-01-01T00:00:00Z".parse().unwrap()));
         }
     }
 
@@ -596,7 +659,7 @@ mod tests {
                 CratesIoClient::with_transport(transport, None, 24, instant_policy(retry_count));
             let result = client.fetch_publish_date("serde", "1.0.0");
             assert!(matches!(result, Err(FetchError::Retryable(_))));
-            assert_eq!(client.transport.call_count(), retry_count as usize);
+            assert_eq!(client.transport.call_count(), retry_count as usize + 1);
         }
     }
 
@@ -618,7 +681,7 @@ mod tests {
         client.fetch_all_versions("serde").unwrap();
 
         let calls = client.transport.calls.borrow();
-        assert!(calls[1].duration_since(calls[0]) >= Duration::from_secs(1));
+        assert!(calls[2].duration_since(calls[1]) >= Duration::from_secs(1));
     }
 
     #[test]
