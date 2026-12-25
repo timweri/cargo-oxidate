@@ -61,7 +61,7 @@ pub fn load(path: &Path, working_dir: &Path) -> Result<LoadedLockfile> {
 
     if !canonical.starts_with(&canonical_working_dir) {
         anyhow::bail!(
-            "Cargo.lock is outside the current directory. Run from the workspace root: {}",
+            "Cargo.lock is outside the current directory: {}. Run from the workspace root",
             path.display()
         );
     }

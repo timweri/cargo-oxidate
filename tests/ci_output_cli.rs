@@ -338,6 +338,22 @@ fn post_parse_input_error_is_a_json_document_with_null_package_counts() {
 }
 
 #[test]
+fn closed_pipes_do_not_change_the_exit_code() {
+    let (project, cache) = fixture();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(BIN)
+        .current_dir(project.path())
+        .args(["--verbose", "--min-age-days", "30", "--cache-path"])
+        .arg(&cache)
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
 fn invalid_format_is_left_to_clap() {
     let project = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)

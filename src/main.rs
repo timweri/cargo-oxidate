@@ -15,6 +15,14 @@ macro_rules! println {
     }};
 }
 
+/// Shadows `eprintln!` too. A lost message must not change the exit code.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod api;
 mod cache;
 mod lockfile;
