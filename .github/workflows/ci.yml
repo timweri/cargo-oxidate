@@ -39,7 +39,7 @@ jobs:
         with:
           min-age-days: '14'
 
-  # Dependency-age check with the released action, independent of this branch's code
+  # Dependency-age check with the pinned action, independent of this branch's code
   dependency-age:
     runs-on: ubuntu-latest
     steps:
