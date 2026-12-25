@@ -1,11 +1,8 @@
 use chrono::{Duration, Utc};
-use flate2::write::GzEncoder;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use tar::Builder;
 use tempfile::{TempDir, tempdir};
 
 const BIN: &str = env!("CARGO_BIN_EXE_cargo-oxidate");
@@ -470,31 +467,19 @@ fn write_crate_source(dir: &Path, name: &str, version: &str) {
     fs::write(dir.join("src/lib.rs"), "").unwrap();
 }
 
-fn write_local_registry(registry: &Path, name: &str, version: &str) {
-    let source = registry.join(".build").join(format!("{name}-{version}"));
-    write_crate_source(&source, name, version);
-    let mut bytes = Vec::new();
-    let encoder = GzEncoder::new(&mut bytes, flate2::Compression::default());
-    let mut tar = Builder::new(encoder);
-    tar.append_dir_all(format!("{name}-{version}"), &source)
-        .unwrap();
-    tar.into_inner().unwrap().finish().unwrap();
-    fs::write(registry.join(format!("{name}-{version}.crate")), &bytes).unwrap();
-    let checksum = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+/// A local registry holding only an index. Resolving never reads the `.crate` files.
+fn write_local_registry(registry: &Path, name: &str, versions: &[&str]) {
     let shard = registry.join("index").join(&name[..2]).join(&name[2..4]);
     fs::create_dir_all(&shard).unwrap();
-    let entry = json!({"name": name, "vers": version, "deps": [], "cksum": checksum, "features": {}, "yanked": false});
-    use std::io::Write;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(shard.join(name))
-        .unwrap()
-        .write_all(format!("{entry}\n").as_bytes())
-        .unwrap();
+    let cksum = "0".repeat(64);
+    let index: String = versions
+        .iter()
+        .map(|version| {
+            let entry = json!({"name": name, "vers": version, "deps": [], "cksum": cksum, "features": {}, "yanked": false});
+            format!("{entry}\n")
+        })
+        .collect();
+    fs::write(shard.join(name), index).unwrap();
 }
 
 /// Cargo with an empty `CARGO_HOME`, so no user-global configuration applies.
@@ -517,8 +502,7 @@ fn printed_command_updates_only_the_selected_workspace_and_registry_package() {
     let project = parent.join(nested);
     let cargo_home = root.path().join("cargo-home");
     fs::create_dir(&cargo_home).unwrap();
-    write_local_registry(&registry, "semver", "1.0.28");
-    write_local_registry(&registry, "semver", "1.0.27");
+    write_local_registry(&registry, "semver", &["1.0.28", "1.0.27"]);
     fs::create_dir_all(parent.join(".cargo")).unwrap();
     fs::write(
         parent.join(".cargo/config.toml"),
