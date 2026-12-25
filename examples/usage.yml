@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check dependency freshness
-        uses: timweri/cargo-oxidate@v0.3.0
+        uses: timweri/cargo-oxidate@v0.4.0
         with:
           cargo-lock-path: 'Cargo.lock'
           min-age-days: '14'
@@ -25,5 +25,5 @@ jobs:
           # Git, path and alternate registry crates are already skipped.
           exempt-packages: |
             my-published-crate
-            another-published-crate
+            another-published-crate@1.2.3
           timeout: '15'
