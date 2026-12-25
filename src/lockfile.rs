@@ -63,6 +63,10 @@ pub fn load(path: &Path, working_dir: &Path) -> Result<LoadedLockfile> {
         ))
         .context("Failed to parse Cargo.lock")?;
 
+    if lockfile.packages.is_empty() && lockfile.root.is_none() {
+        anyhow::bail!("Cargo.lock has no packages: {}", path.display());
+    }
+
     let packages = lockfile
         .packages
         .into_iter()
@@ -349,6 +353,17 @@ source = "registry+https://example.com/index"
         let result = load(Path::new("Cargo.lock"), working_dir.path());
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn lockfile_without_packages_is_rejected() {
+        for contents in ["", LOCKFILE_HEADER] {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join("Cargo.lock"), contents).unwrap();
+
+            let error = load(Path::new("Cargo.lock"), dir.path()).err().unwrap();
+            assert!(error.to_string().contains("no packages"), "{error}");
+        }
     }
 
     #[test]
