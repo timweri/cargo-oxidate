@@ -642,8 +642,28 @@ mod tests {
         for name in names {
             assert!(client.fetch_publish_date(name, "1.0.0").unwrap().is_some());
         }
-        assert!(client.fetch_index_records("h", "1.0.0").is_err());
         assert_eq!(client.transport.call_count(), 6 + 7);
+    }
+
+    #[test]
+    fn suggestion_fetches_retry_and_stop_after_three_failing_crates() {
+        let transport = FakeTransport::default();
+        transport.push(&index_url("a"), ScriptedResponse::Http(500, String::new()));
+        transport.push(
+            &index_url("a"),
+            ScriptedResponse::Http(200, r#"{"vers":"1.0.0"}"#.into()),
+        );
+        for name in ["b", "c", "d"] {
+            transport.push(&index_url(name), ScriptedResponse::Error);
+            transport.push(&index_url(name), ScriptedResponse::Error);
+        }
+
+        let mut client = CratesIoClient::with_transport(transport, None, 24, instant_policy(2));
+        assert_eq!(client.fetch_index_records("a", "1.0.0").unwrap().len(), 1);
+        for name in ["b", "c", "d", "e"] {
+            assert!(client.fetch_index_records(name, "1.0.0").is_err());
+        }
+        assert_eq!(client.transport.call_count(), 8);
     }
 
     #[test]

@@ -29,7 +29,6 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
             "publish_dates": {
                 "widget/1.0.0": (Utc::now() - Duration::days(1)).to_rfc3339(),
             },
-            "index_records": {},
         }))
         .unwrap(),
     )
