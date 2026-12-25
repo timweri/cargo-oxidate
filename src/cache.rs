@@ -7,7 +7,7 @@ use std::io::{BufWriter, ErrorKind};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-use crate::api::{CrateVersionInfo, IndexRecord};
+use crate::api::IndexRecord;
 
 const CACHE_VERSION: u32 = 1;
 
@@ -15,15 +15,9 @@ const CACHE_VERSION: u32 = 1;
 struct CacheData {
     version: u32,
     publish_dates: HashMap<String, DateTime<Utc>>,
-    all_versions: HashMap<String, AllVersionsEntry>,
-    #[serde(default)]
+    // Renamed from `index_records`, whose entries have no publish dates.
+    #[serde(default, rename = "dated_index_records")]
     index_records: HashMap<String, IndexRecordsEntry>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct AllVersionsEntry {
-    fetched_at: DateTime<Utc>,
-    versions: Vec<CrateVersionInfo>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,7 +141,7 @@ impl ResponseCache {
         file.write(&self.data).map_err(|error| CacheWarning {
             path: file.path.clone(),
             message: format!(
-                "Could not save cache: {error}. This does not change the dependency check result"
+                "Could not save cache: {error:#}. This does not change the dependency check result"
             ),
         })
     }
@@ -163,23 +157,16 @@ impl ResponseCache {
         self.dirty = true;
     }
 
-    pub fn get_all_versions(&self, name: &str, max_age: Duration) -> Option<Vec<CrateVersionInfo>> {
-        let entry = self.data.all_versions.get(name)?;
-        (Utc::now() - entry.fetched_at <= max_age).then(|| entry.versions.clone())
-    }
-
-    pub fn set_all_versions(&mut self, name: &str, versions: Vec<CrateVersionInfo>) {
-        let entry = AllVersionsEntry {
-            fetched_at: Utc::now(),
-            versions,
-        };
-        self.data.all_versions.insert(name.to_string(), entry);
-        self.dirty = true;
-    }
-
     pub fn get_index_records(&self, name: &str, max_age: Duration) -> Option<&IndexRecordsEntry> {
         let entry = self.data.index_records.get(name)?;
         (entry.fetched_this_run || Utc::now() - entry.fetched_at <= max_age).then_some(entry)
+    }
+
+    pub fn index_records(&self, name: &str) -> &[IndexRecord] {
+        self.data
+            .index_records
+            .get(name)
+            .map_or(&[], |entry| &entry.records)
     }
 
     pub fn set_index_records(&mut self, name: &str, records: Vec<IndexRecord>) {
@@ -202,14 +189,6 @@ mod tests {
         DateTime::parse_from_rfc3339("2024-09-02T15:30:00Z")
             .unwrap()
             .with_timezone(&Utc)
-    }
-
-    fn sample_version() -> CrateVersionInfo {
-        CrateVersionInfo {
-            num: "1.0.0".to_string(),
-            created_at: sample_date(),
-            yanked: false,
-        }
     }
 
     #[test]
@@ -238,29 +217,6 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(sibling).unwrap(), "other work");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn all_versions_ttl_expiry() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("cache.json");
-
-        let mut cache = ResponseCache::load(Some(&path));
-        cache.set_all_versions("serde", vec![sample_version()]);
-
-        // Fresh entry within TTL is returned.
-        assert!(
-            cache
-                .get_all_versions("serde", Duration::hours(1))
-                .is_some()
-        );
-
-        // With TTL of 0 (or negative), the entry is considered stale.
-        assert!(
-            cache
-                .get_all_versions("serde", Duration::seconds(-1))
-                .is_none()
-        );
     }
 
     #[test]
@@ -295,7 +251,7 @@ mod tests {
             ("bad.json", "{ not valid json", "Could not read cache"),
             (
                 "future.json",
-                r#"{"version":99,"publish_dates":{"serde/1.0.0":"2020-01-01T00:00:00Z"},"all_versions":{}}"#,
+                r#"{"version":99,"publish_dates":{"serde/1.0.0":"2020-01-01T00:00:00Z"}}"#,
                 "Cache version 99 is unsupported",
             ),
         ];
@@ -339,11 +295,7 @@ mod tests {
             let dir = tempdir().unwrap();
             let path = dir.path().join("cache.json");
             if existing {
-                fs::write(
-                    &path,
-                    r#"{"version":1,"publish_dates":{},"all_versions":{}}"#,
-                )
-                .unwrap();
+                fs::write(&path, r#"{"version":1,"publish_dates":{}}"#).unwrap();
             }
             let mut cache = ResponseCache::load(Some(&path));
             cache.set_publish_date("serde", "1.0.0", sample_date());
@@ -361,7 +313,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("cache.json");
         let link = dir.path().join("link.json");
-        let original = r#"{"version":1,"publish_dates":{},"all_versions":{}}"#;
+        let original = r#"{"version":1,"publish_dates":{}}"#;
         fs::write(&path, original).unwrap();
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let mut cache = ResponseCache::load(Some(&link));
@@ -399,7 +351,7 @@ mod tests {
         // A cache file as written by a release before index_records existed.
         fs::write(
             &path,
-            r#"{"version":1,"publish_dates":{"serde/1.0.0":"2020-01-01T00:00:00Z"},"all_versions":{}}"#,
+            r#"{"version":1,"publish_dates":{"serde/1.0.0":"2020-01-01T00:00:00Z"}}"#,
         )
         .unwrap();
 

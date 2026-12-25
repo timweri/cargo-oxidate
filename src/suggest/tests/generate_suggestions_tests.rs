@@ -150,7 +150,7 @@ fn a_bad_violation_does_not_abort_the_others() {
     let transport = FakeTransport::default();
     // "serde" has no scripted response: its unparsable locked version
     // must be skipped before its versions are fetched.
-    transport.versions_error("down");
+    transport.index_error("down");
     transport.versions("syn", &[("1.0.0", 50), ("1.1.0", 5)]);
     let violations = [
         too_new("serde", "not-a-version"),
@@ -193,7 +193,8 @@ fn a_bad_violation_does_not_abort_the_others() {
                 "down",
                 "1.0.0",
                 OutcomeKind::Unavailable {
-                    reason: "Network error fetching versions for down: connection timed out".into(),
+                    reason: "Network error fetching index record for down: connection timed out"
+                        .into(),
                 }
             ),
             outcome("syn", "1.1.0", suggested("1.0.0", 50, &[])),
@@ -467,10 +468,10 @@ fn also_suggested_stays_keyed_by_name_and_version_when_the_blocker_is_duplicated
     // the app suggestion, and the blocker is source-qualified.
     let transport = FakeTransport::default();
     transport.versions("serde", &[("1.5.0", 5), ("1.4.0", 50)]);
-    transport.versions("app", &[("1.1.0", 5), ("1.0.0", 50)]);
     transport.index_ok(
         "app",
-        r#"{"vers":"1.1.0","deps":[{"name":"serde","req":"^1.5"}]}"#,
+        r#"{"vers":"1.1.0","deps":[{"name":"serde","req":"^1.5"}]}
+           {"vers":"1.0.0","pubtime":"2023-11-12T00:00:00Z"}"#,
     );
     let packages = [
         pkg("serde", "1.5.0", &[]),
@@ -503,18 +504,18 @@ fn unavailable_outcomes_keep_the_locked_version_and_qualified_spec() {
         (
             "1.0.102",
             Some(ScriptedResponse::Error),
-            "Network error fetching versions for anyhow: connection timed out",
+            "Network error fetching index record for anyhow: connection timed out",
         ),
         (
             "1.0.102",
             Some(ScriptedResponse::Http(404, String::new())),
-            "HTTP 404 fetching versions for anyhow",
+            "crates.io returned no versions for anyhow",
         ),
     ];
     for (version, response, reason) in cases {
         let transport = FakeTransport::default();
         if let Some(response) = response {
-            transport.push(&versions_url("anyhow"), response);
+            transport.push(&index_url("anyhow"), response);
         }
         let packages = [
             pkg("anyhow", version, &[]),
@@ -708,21 +709,18 @@ fn also_suggested_follows_whether_the_blocker_itself_has_a_suggestion() {
     // "y" blocks "target" and is itself too new; whether y's own walk
     // finds a downgrade decides whether the block may claim a fix for y.
     let cases = [
-        (&[("1.5.0", 5)][..], false, OutcomeKind::NoEligibleDowngrade),
+        ("", false, OutcomeKind::NoEligibleDowngrade),
         (
-            &[("1.5.0", 5), ("1.4.0", 50)],
+            r#"{"vers":"1.4.0","pubtime":"2023-11-12T00:00:00Z"}"#,
             true,
             suggested("1.4.0", 50, &[]),
         ),
     ];
-    for (y_versions, also_suggested, expected) in cases {
+    for (older_y, also_suggested, expected) in cases {
         let transport = FakeTransport::default();
         transport.versions("target", &[("1.5.0", 5), ("1.4.0", 50)]);
-        transport.versions("y", y_versions);
-        transport.index_ok(
-            "y",
-            r#"{"vers":"1.5.0","deps":[{"name":"target","req":"^1.5"}]}"#,
-        );
+        let y = r#"{"vers":"1.5.0","deps":[{"name":"target","req":"^1.5"}]}"#;
+        transport.index_ok("y", &format!("{y}\n{older_y}"));
         let violations = [too_new("target", "1.5.0"), too_new("y", "1.5.0")];
         let packages = [
             pkg("target", "1.5.0", &[]),
@@ -740,7 +738,7 @@ fn also_suggested_follows_whether_the_blocker_itself_has_a_suggestion() {
                 ),
                 outcome("y", "1.5.0", expected),
             ],
-            "y versions {y_versions:?}"
+            "older y {older_y:?}"
         );
     }
 }
@@ -752,10 +750,11 @@ fn also_suggested_is_false_when_only_another_version_of_the_blocker_is_suggested
     // version, so the block must not point at the unrelated 1.5.0 fix.
     let transport = FakeTransport::default();
     transport.versions("target", &[("1.5.0", 5), ("1.4.0", 50)]);
-    transport.versions("foo", &[("1.5.0", 5), ("1.4.0", 50), ("2.5.0", 5)]);
     transport.index_ok(
         "foo",
-        r#"{"vers":"2.5.0","deps":[{"name":"target","req":"^1.5"}]}"#,
+        r#"{"vers":"1.4.0","pubtime":"2023-11-12T00:00:00Z"}
+           {"vers":"1.5.0"}
+           {"vers":"2.5.0","deps":[{"name":"target","req":"^1.5"}]}"#,
     );
     let violations = [
         too_new("target", "1.5.0"),

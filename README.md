@@ -95,7 +95,7 @@ cargo oxidate --min-age-days 14 --cache-path ~/.cache/cargo-oxidate.json
 ```
 
 You can also set `CARGO_OXIDATE_CACHE_PATH`. Use a regular file outside the checkout, because the check trusts its dates.
-Publish dates stay cached indefinitely. Version listings expire after 24 hours by default.
+Publish dates stay cached indefinitely. Index records expire after 24 hours by default.
 
 ## CLI reference
 

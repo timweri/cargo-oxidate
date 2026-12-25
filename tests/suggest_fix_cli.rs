@@ -53,7 +53,6 @@ fn edit_cache(path: &Path, edit: impl FnOnce(&mut Value)) {
 fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
     let now = Utc::now();
     let mut publish_dates = serde_json::Map::new();
-    let mut all_versions = serde_json::Map::new();
     let mut index_records = serde_json::Map::new();
 
     for (name, locked, locked_age, versions) in entries {
@@ -61,22 +60,14 @@ fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
             format!("{name}/{locked}"),
             json!(now - Duration::days(*locked_age)),
         );
-        all_versions.insert(
-            (*name).to_string(),
-            json!({
-                "fetched_at": now,
-                "versions": versions.iter().map(|(version, age)| json!({
-                    "num": version,
-                    "created_at": now - Duration::days(*age),
-                    "yanked": false,
-                })).collect::<Vec<_>>(),
-            }),
-        );
         index_records.insert(
             (*name).to_string(),
             json!({
                 "fetched_at": now,
-                "records": [{ "vers": locked, "yanked": false, "deps": [] }],
+                "records": versions.iter().map(|(version, age)| json!({
+                    "vers": version,
+                    "pubtime": now - Duration::days(*age),
+                })).collect::<Vec<_>>(),
             }),
         );
     }
@@ -87,8 +78,7 @@ fn write_cache(dir: &Path, entries: &[CacheEntry<'_>]) -> PathBuf {
         serde_json::to_vec(&json!({
             "version": 1,
             "publish_dates": publish_dates,
-            "all_versions": all_versions,
-            "index_records": index_records,
+            "dated_index_records": index_records,
         }))
         .unwrap(),
     )
@@ -113,7 +103,7 @@ fn copied_fixture() -> TempDir {
 
 fn set_gamma_requirement(cache: &Path, requirement: &str) {
     edit_cache(cache, |data| {
-        data["index_records"]["consumer"]["records"][0]["deps"] =
+        data["dated_index_records"]["consumer"]["records"][0]["deps"] =
             json!([{"name": "gamma", "req": requirement}]);
     });
 }
@@ -204,7 +194,7 @@ fn suggest_fix_cli_reports_excluded_lower_versions_as_no_eligible_downgrade() {
             ],
         );
         edit_cache(&cache, |cache| {
-            cache["all_versions"]["delta"]["versions"][1]["yanked"] = json!(yanked);
+            cache["dated_index_records"]["delta"]["records"][1]["yanked"] = json!(yanked);
         });
 
         let output = run_suggest_fix(project.path(), &cache, extra_args);
@@ -368,7 +358,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     .unwrap();
     let cache = write_cache(
         project.path(),
-        &[("alpha", "1.5.0", 2, vec![("1.4.0", 80)])],
+        &[("alpha", "1.5.0", 2, vec![("1.5.0", 2), ("1.4.0", 80)])],
     );
     let output = run_suggest_fix(project.path(), &cache, &[]);
     assert_eq!(output.status.code(), Some(1));

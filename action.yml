@@ -34,7 +34,7 @@ inputs:
     required: false
     default: 'false'
   cache-responses:
-    description: 'Cache crates.io API responses between runs'
+    description: 'Cache crates.io responses between runs'
     required: false
     default: 'true'
 
@@ -79,15 +79,15 @@ runs:
         path: ~/.cargo-oxidate-bin
         key: ${{ steps.cache-binary.outputs.cache-primary-key }}
 
-    - name: Restore crates.io API responses
+    - name: Restore crates.io responses
       if: inputs.cache-responses == 'true'
       id: restore-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cargo-oxidate-cache/responses.json
-        key: cargo-oxidate-responses-v1-${{ runner.os }}-${{ hashFiles(inputs.cargo-lock-path) }}
+        key: cargo-oxidate-responses-v2-${{ runner.os }}-${{ hashFiles(inputs.cargo-lock-path) }}
         restore-keys: |
-          cargo-oxidate-responses-v1-${{ runner.os }}-
+          cargo-oxidate-responses-v2-${{ runner.os }}-
 
     - name: Run cargo-oxidate
       id: run
@@ -138,7 +138,7 @@ runs:
 
     # Exit 1 means violations: every lookup finished, so the cache is complete
     # and worth saving. Exit 2 can leave it partial, so that run saves nothing.
-    - name: Save crates.io API responses
+    - name: Save crates.io responses
       if: (success() || steps.run.outputs.exit-code == '1') && inputs.cache-responses == 'true' && steps.restore-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:

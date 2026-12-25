@@ -18,18 +18,6 @@ struct VersionInfo {
     created_at: DateTime<Utc>,
 }
 
-#[derive(Deserialize)]
-struct CrateResponse {
-    versions: Vec<CrateVersionInfo>,
-}
-
-#[derive(Deserialize, Serialize, Clone)]
-pub struct CrateVersionInfo {
-    pub num: String,
-    pub created_at: DateTime<Utc>,
-    pub yanked: bool,
-}
-
 /// One version's record from the crates.io sparse index: its own version
 /// string, whether it's yanked, and the requirements it places on its own
 /// dependencies (used to check whether a candidate downgrade would still
@@ -87,7 +75,7 @@ pub fn sparse_index_path(name: &str) -> String {
 pub enum FetchError {
     /// Retryable: network timeout, connection error, 429, 5xx
     Retryable(String),
-    /// Permanent: non-retryable client errors, missing version listings, parse errors
+    /// Permanent: non-retryable client errors, parse errors
     Permanent(String),
 }
 
@@ -129,6 +117,9 @@ pub trait Transport {
     fn get(&self, url: &str) -> Result<HttpResponse, TransportError>;
 }
 
+/// The largest index files pass ureq's default of 10 MB.
+const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+
 /// The production transport, backed by a `ureq::Agent`.
 pub struct UreqTransport {
     agent: ureq::Agent,
@@ -162,6 +153,8 @@ impl Transport for UreqTransport {
         let status = response.status().as_u16();
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
             .read_to_vec()
             .map_err(|e| TransportError(e.to_string()))?;
 
@@ -188,7 +181,7 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Index failures in a row after which only the API is asked for dates.
+/// Crates in a row the index may fail for before the rest of the run skips it.
 const MAX_INDEX_FAILURES: u32 = 3;
 
 pub struct CratesIoClient<T: Transport = UreqTransport> {
@@ -325,20 +318,12 @@ impl<T: Transport> CratesIoClient<T> {
 
         // The index has no rate limit. The slower API has the last word when
         // the index fails, lags behind or has no date for this version.
-        if self.index_failures < MAX_INDEX_FAILURES {
-            let records = self.fetch_index_record_uncached(name);
-            // An index that hangs would cost every package a full timeout.
-            self.index_failures = match records {
-                Err(FetchError::Retryable(_)) => self.index_failures + 1,
-                _ => 0,
-            };
-            if let Ok(records) = records
-                && let Some(record) = records.iter().find(|r| r.vers == version)
-                && let Some(date) = record.pubtime
-            {
-                self.cache.set_publish_date(name, version, date);
-                return Ok(Some(date));
-            }
+        if let Ok(records) = self.fetch_live_index(name, false)
+            && let Some(record) = find_record(&records, version)
+            && let Some(date) = record.pubtime
+        {
+            self.cache.set_publish_date(name, version, date);
+            return Ok(Some(date));
         }
 
         let result = self.with_retry(|client| {
@@ -352,28 +337,28 @@ impl<T: Transport> CratesIoClient<T> {
         result
     }
 
-    fn fetch_all_versions_uncached(&self, name: &str) -> Result<Vec<CrateVersionInfo>, FetchError> {
-        let url = format!("https://crates.io/api/v1/crates/{name}");
-        let subject = format!("fetching versions for {name}");
-        let data: Option<CrateResponse> = self.fetch_json(&url, &subject)?;
-        data.map(|d| d.versions)
-            .ok_or_else(|| FetchError::Permanent(format!("HTTP 404 {subject}")))
-    }
-
-    pub fn fetch_all_versions(&mut self, name: &str) -> Result<Vec<CrateVersionInfo>, FetchError> {
-        if let Some(versions) = self.cache.get_all_versions(name, self.cache_max_age) {
-            return Ok(versions);
+    /// Skips an index that keeps failing: one that hangs would cost every
+    /// crate a full timeout.
+    fn fetch_live_index(
+        &mut self,
+        name: &str,
+        retry: bool,
+    ) -> Result<Vec<IndexRecord>, FetchError> {
+        if self.index_failures >= MAX_INDEX_FAILURES {
+            return Err(FetchError::Permanent(
+                "The crates.io index is not responding".to_string(),
+            ));
         }
-
-        let result = self.with_retry(|client| {
-            let result = client.fetch_all_versions_uncached(name)?;
-            if !result.is_empty() {
-                client.cache.set_all_versions(name, result.clone());
-            }
-            Ok(result)
-        });
-        self.pace();
-        result
+        let records = if retry {
+            self.with_retry(|client| client.fetch_index_record_uncached(name))
+        } else {
+            self.fetch_index_record_uncached(name)
+        };
+        self.index_failures = match records {
+            Err(FetchError::Retryable(_)) => self.index_failures + 1,
+            _ => 0,
+        };
+        records
     }
 
     fn fetch_index_record_uncached(&self, name: &str) -> Result<Vec<IndexRecord>, FetchError> {
@@ -397,25 +382,36 @@ impl<T: Transport> CratesIoClient<T> {
     /// A live sparse-index response is authoritative for this run, even
     /// when empty. A persisted response must be fresh and contain the
     /// requested version. The static index is outside API pacing.
+    pub fn fetch_index_records(
+        &mut self,
+        name: &str,
+        needed_version: &str,
+    ) -> Result<&[IndexRecord], FetchError> {
+        let usable = self
+            .cache
+            .get_index_records(name, self.cache_max_age)
+            .is_some_and(|entry| {
+                entry.fetched_this_run || find_record(&entry.records, needed_version).is_some()
+            });
+        if !usable {
+            let records = self.fetch_live_index(name, true)?;
+            self.cache.set_index_records(name, records);
+        }
+        Ok(self.cache.index_records(name))
+    }
+
     pub fn fetch_index_record(
         &mut self,
         name: &str,
         needed_version: &str,
-    ) -> Result<Option<IndexRecord>, FetchError> {
-        let select =
-            |records: &[IndexRecord]| records.iter().find(|r| r.vers == needed_version).cloned();
-        if let Some(entry) = self.cache.get_index_records(name, self.cache_max_age) {
-            let selected = select(&entry.records);
-            if entry.fetched_this_run || selected.is_some() {
-                return Ok(selected);
-            }
-        }
-
-        let records = self.with_retry(|client| client.fetch_index_record_uncached(name))?;
-        let selected = select(&records);
-        self.cache.set_index_records(name, records);
-        Ok(selected)
+    ) -> Result<Option<&IndexRecord>, FetchError> {
+        let records = self.fetch_index_records(name, needed_version)?;
+        Ok(find_record(records, needed_version))
     }
+}
+
+fn find_record<'a>(records: &'a [IndexRecord], version: &str) -> Option<&'a IndexRecord> {
+    records.iter().find(|r| r.vers == version)
 }
 
 /// Test-only fake `Transport` and URL helpers, shared by this module's own
@@ -481,10 +477,6 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn versions_url(name: &str) -> String {
-        format!("https://crates.io/api/v1/crates/{name}")
-    }
-
     pub(crate) fn index_url(name: &str) -> String {
         format!("https://index.crates.io/{}", super::sparse_index_path(name))
     }
@@ -519,7 +511,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{
         FakeTransport, ScriptedResponse, api_only_transport, index_url, instant_policy,
-        version_body, version_url, versions_url,
+        version_body, version_url,
     };
     use super::*;
     use std::time::Instant;
@@ -654,6 +646,27 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_fetches_retry_and_stop_after_three_failing_crates() {
+        let transport = FakeTransport::default();
+        transport.push(&index_url("a"), ScriptedResponse::Http(500, String::new()));
+        transport.push(
+            &index_url("a"),
+            ScriptedResponse::Http(200, r#"{"vers":"1.0.0"}"#.into()),
+        );
+        for name in ["b", "c", "d"] {
+            transport.push(&index_url(name), ScriptedResponse::Error);
+            transport.push(&index_url(name), ScriptedResponse::Error);
+        }
+
+        let mut client = CratesIoClient::with_transport(transport, None, 24, instant_policy(2));
+        assert_eq!(client.fetch_index_records("a", "1.0.0").unwrap().len(), 1);
+        for name in ["b", "c", "d", "e"] {
+            assert!(client.fetch_index_records(name, "1.0.0").is_err());
+        }
+        assert_eq!(client.transport.call_count(), 8);
+    }
+
+    #[test]
     fn an_index_without_the_date_falls_back_to_the_api() {
         let responses = [
             ScriptedResponse::Error,
@@ -714,17 +727,17 @@ mod tests {
             ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
         );
         transport.push(
-            &versions_url("serde"),
-            ScriptedResponse::Http(200, r#"{"versions":[]}"#.into()),
+            &version_url("serde", "1.0.1"),
+            ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
         );
         let mut client =
             CratesIoClient::with_transport(transport, None, 24, RetryPolicy::default());
 
         client.fetch_publish_date("serde", "1.0.0").unwrap();
-        client.fetch_all_versions("serde").unwrap();
+        client.fetch_publish_date("serde", "1.0.1").unwrap();
 
         let calls = client.transport.calls.borrow();
-        assert!(calls[2].duration_since(calls[1]) >= Duration::from_secs(1));
+        assert!(calls[3].duration_since(calls[1]) >= Duration::from_secs(1));
     }
 
     #[test]
@@ -747,36 +760,6 @@ mod tests {
         assert!(result.is_some());
         assert_eq!(client.transport.call_count(), 0);
         assert!(started.elapsed() < Duration::from_millis(300));
-    }
-
-    #[test]
-    fn all_versions_cache_hit_issues_no_request() {
-        let transport = FakeTransport::default();
-        let mut client = fast_client(transport);
-        client.cache.set_all_versions("serde", vec![]);
-
-        let result = client.fetch_all_versions("serde").unwrap();
-        assert!(result.is_empty());
-        assert_eq!(client.transport.call_count(), 0);
-    }
-
-    #[test]
-    fn fetch_all_versions_retries_and_parses() {
-        let url = versions_url("serde");
-        let transport = FakeTransport::default();
-        transport.push(&url, ScriptedResponse::Http(500, String::new()));
-        transport.push(
-            &url,
-            ScriptedResponse::Http(
-                200,
-                r#"{"versions":[{"num":"1.0.0","created_at":"2020-01-01T00:00:00Z","yanked":false}]}"#.to_string(),
-            ),
-        );
-
-        let mut client = fast_client(transport);
-        let result = client.fetch_all_versions("serde").unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].num, "1.0.0");
     }
 
     #[test]

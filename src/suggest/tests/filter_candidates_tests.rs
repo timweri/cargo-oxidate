@@ -2,7 +2,7 @@ use super::*;
 
 /// The versions `filter_candidates` keeps for `locked`, in order.
 fn kept(
-    versions: &[CrateVersionInfo],
+    versions: &[IndexRecord],
     locked: &str,
     max_days: Option<u64>,
     allow_prerelease: bool,
@@ -20,7 +20,7 @@ fn kept(
 }
 
 /// Versions published `days_ago` days before `now()`, none yanked.
-fn published(entries: &[(&str, i64)]) -> Vec<CrateVersionInfo> {
+fn published(entries: &[(&str, i64)]) -> Vec<IndexRecord> {
     entries
         .iter()
         .map(|&(num, days_ago)| make_version(num, days_ago, false))

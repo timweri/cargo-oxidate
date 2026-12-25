@@ -89,7 +89,7 @@ struct Cli {
     #[arg(long, env = "CARGO_OXIDATE_CACHE_PATH")]
     cache_path: Option<PathBuf>,
 
-    /// Maximum age in hours for cached all-versions responses
+    /// Maximum age in hours for cached index records (publish dates never expire)
     #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u64).range(..=MAX_CACHE_AGE_HOURS))]
     cache_max_age_hours: u64,
 
