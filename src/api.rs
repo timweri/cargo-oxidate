@@ -86,8 +86,8 @@ pub struct HttpResponse {
 /// The only part of the crates.io client that is generic: issuing a GET
 /// request. Retry, status classification, and caching are all built on top
 /// of this trait, so tests can drive them by implementing it instead of
-/// hitting the network. `Err` means no response arrived (timeout, connection
-/// refused, TLS error, ...).
+/// hitting the network. `Err` means no complete response arrived (timeout,
+/// connection refused, TLS error, ...).
 pub trait Transport {
     fn get(&self, url: &str) -> Result<HttpResponse, String>;
 }
@@ -136,7 +136,7 @@ impl Transport for UreqTransport {
 /// Retry and pacing timing, fixed at construction. Tests build one with
 /// zeroed delays so the suite doesn't sleep; production uses `Default`.
 pub(crate) struct RetryPolicy {
-    pub(crate) retry_count: u32,
+    pub(crate) attempts: u32,
     pub(crate) retry_delay: Duration,
     pub(crate) pacing_delay: Duration,
 }
@@ -144,7 +144,7 @@ pub(crate) struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            retry_count: 3,
+            attempts: 3,
             // crates.io asks for at most one API request per second.
             retry_delay: Duration::from_secs(1),
             pacing_delay: Duration::from_secs(1),
@@ -261,7 +261,7 @@ impl<T: Transport> CratesIoClient<T> {
 
         let url = format!("https://crates.io/api/v1/crates/{name}/{version}");
         let subject = format!("for {name}@{version}");
-        let body = self.fetch_body(&url, &subject, self.retry_policy.retry_count);
+        let body = self.fetch_body(&url, &subject, self.retry_policy.attempts);
         std::thread::sleep(self.retry_policy.pacing_delay);
         let Some(body) = body? else { return Ok(None) };
         let data: CrateVersionResponse = serde_json::from_slice(&body).map_err(|e| {
@@ -321,7 +321,7 @@ impl<T: Transport> CratesIoClient<T> {
                 entry.fetched_this_run || find_record(&entry.records, needed_version).is_some()
             });
         if !usable {
-            let records = self.fetch_live_index(name, self.retry_policy.retry_count)?;
+            let records = self.fetch_live_index(name, self.retry_policy.attempts)?;
             self.cache.set_index_records(name, records);
         }
         Ok(self.cache.index_records(name))
@@ -424,9 +424,9 @@ pub(crate) mod test_support {
     }
 
     /// Retry and pacing delays zeroed out, so the test suite doesn't sleep.
-    pub(crate) fn instant_policy(retry_count: u32) -> super::RetryPolicy {
+    pub(crate) fn instant_policy(attempts: u32) -> super::RetryPolicy {
         super::RetryPolicy {
-            retry_count,
+            attempts,
             retry_delay: super::Duration::ZERO,
             pacing_delay: super::Duration::ZERO,
         }
@@ -638,19 +638,19 @@ mod tests {
     }
 
     #[test]
-    fn gives_up_after_retry_count_attempts() {
-        for retry_count in [1, 3] {
+    fn gives_up_after_the_configured_attempts() {
+        for attempts in [1, 3] {
             let url = version_url("serde", "1.0.0");
             let transport = api_only_transport();
-            for _ in 0..retry_count {
+            for _ in 0..attempts {
                 transport.push(&url, ScriptedResponse::Http(503, String::new()));
             }
 
             let mut client =
-                CratesIoClient::with_transport(transport, None, 24, instant_policy(retry_count));
+                CratesIoClient::with_transport(transport, None, 24, instant_policy(attempts));
             let result = client.fetch_publish_date("serde", "1.0.0");
             assert!(matches!(result, Err(FetchError::Retryable(_))));
-            assert_eq!(client.transport.call_count(), retry_count as usize + 1);
+            assert_eq!(client.transport.call_count(), attempts as usize + 1);
         }
     }
 
