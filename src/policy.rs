@@ -32,8 +32,12 @@ impl FreshnessPolicy {
         })
     }
 
-    pub fn is_exempt(&self, name: &str) -> bool {
-        self.policy.exempt.iter().any(|exempt| exempt == name)
+    /// An entry is `name`, or `name@version` for a single release.
+    pub fn is_exempt(&self, name: &str, version: &str) -> bool {
+        self.policy
+            .exempt
+            .iter()
+            .any(|entry| entry == name || entry.split_once('@') == Some((name, version)))
     }
 
     pub fn report_policy(&self) -> &Policy {
@@ -157,11 +161,18 @@ mod tests {
 
     #[test]
     fn exemptions_are_trimmed_deduplicated_and_sorted() {
-        let exempt = [" zeta ", "alpha", "zeta"].map(String::from).to_vec();
+        let exempt = [" zeta ", "alpha", "zeta", "beta@1.0.0"]
+            .map(String::from)
+            .to_vec();
         let policy = FreshnessPolicy::new(&Policy::new(Some(7), None, false, exempt)).unwrap();
 
-        assert_eq!(policy.report_policy().exempt, ["alpha", "zeta"]);
-        assert!(policy.is_exempt("zeta"));
-        assert!(!policy.is_exempt(" zeta "));
+        assert_eq!(
+            policy.report_policy().exempt,
+            ["alpha", "beta@1.0.0", "zeta"]
+        );
+        assert!(policy.is_exempt("zeta", "1.0.0"));
+        assert!(!policy.is_exempt(" zeta ", "1.0.0"));
+        assert!(policy.is_exempt("beta", "1.0.0"));
+        assert!(!policy.is_exempt("beta", "1.0.1"));
     }
 }

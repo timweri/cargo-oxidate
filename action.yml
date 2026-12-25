@@ -18,7 +18,7 @@ inputs:
     description: 'Maximum age in days. Packages older than this are flagged (staleness).'
     required: false
   exempt-packages:
-    description: 'Newline-separated list of package names to exempt from checks'
+    description: 'Newline-separated packages to exempt from checks, as name or name@version'
     required: false
     default: ''
   exclude-missing:

@@ -61,7 +61,7 @@ struct Cli {
     #[arg(long, value_parser = clap::value_parser!(u64).range(..=MAX_AGE_DAYS))]
     max_age_days: Option<u64>,
 
-    /// Comma-separated list of package names to exempt from checks
+    /// Comma-separated packages to exempt from checks, as `name` or `name@version`
     #[arg(long, value_delimiter = ',')]
     exempt: Vec<String>,
 
@@ -213,7 +213,7 @@ fn check_packages<T: api::Transport>(
             summary.unsupported_packages += 1;
             continue;
         }
-        if freshness_policy.is_exempt(&pkg.name) {
+        if freshness_policy.is_exempt(&pkg.name, &pkg.version) {
             summary.exempt_packages += 1;
             continue;
         }
