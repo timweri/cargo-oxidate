@@ -338,6 +338,24 @@ fn post_parse_input_error_is_a_json_document_with_null_package_counts() {
 }
 
 #[test]
+fn invalid_format_is_left_to_clap() {
+    let project = tempfile::tempdir().unwrap();
+    let output = Command::new(BIN)
+        .current_dir(project.path())
+        .args(["--format", "yaml", "--min-age-days", "30"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("invalid value")
+    );
+}
+
+#[test]
 fn a_certificate_file_without_certificates_causes_a_warning() {
     let (project, cache) = fixture();
     for file in ["Cargo.lock", "missing.pem"] {
@@ -354,22 +372,4 @@ fn a_certificate_file_without_certificates_causes_a_warning() {
             "{stderr}"
         );
     }
-}
-
-#[test]
-fn invalid_format_is_left_to_clap() {
-    let project = tempfile::tempdir().unwrap();
-    let output = Command::new(BIN)
-        .current_dir(project.path())
-        .args(["--format", "yaml", "--min-age-days", "30"])
-        .output()
-        .unwrap();
-
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("invalid value")
-    );
 }
