@@ -38,13 +38,14 @@ because many crates’ newest version is older than that.
 Add this step after checkout or see the [full workflow](https://github.com/timweri/cargo-oxidate/blob/main/examples/usage.yml).
 
 ```yaml
-- uses: timweri/cargo-oxidate@v0.3.0
+- uses: timweri/cargo-oxidate@v0.4.0
   with:
     min-age-days: 14
 ```
 
-The Action caches responses by default. Build with `--locked`, or Cargo may update a stale
-lockfile to releases the check never saw.
+The Action caches responses by default. Set `cache-responses: false` to turn that off.
+
+Build with `--locked`, or Cargo may update a stale lockfile to releases the check never saw.
 
 <details>
 <summary>Caches and extra lockfiles</summary>
@@ -99,12 +100,24 @@ Publish dates stay cached indefinitely. Index records expire after 24 hours by d
 
 ## CLI reference
 
-Use `--exempt foo,bar` to skip packages by name. See `cargo oxidate --help` for all flags.
+Use `--exempt foo,bar@1.2.3` to skip every release of `foo` and only release `1.2.3` of `bar`.
+See `cargo oxidate --help` for all flags.
 
 | Option | Range | Default |
 | --- | --- | --- |
 | `--min-age-days`, `--max-age-days` | 0–100,000 days, minimum ≤ maximum | None |
 | `--timeout` | 1–86,400 seconds | 10 |
 | `--cache-max-age-hours` | 0–10,000,000 hours | 24 |
+
+<details>
+<summary>Proxies and certificates</summary>
+
+Set `HTTPS_PROXY` for an HTTP proxy, or `ALL_PROXY` for a SOCKS proxy such as `socks5h://localhost:1080`.
+`ALL_PROXY` wins if both are set.
+
+If your proxy inspects TLS, set `SSL_CERT_FILE` to a PEM file with the certificates to trust.
+It replaces the built-in certificates.
+
+</details>
 
 [MIT license](https://github.com/timweri/cargo-oxidate/blob/main/LICENSE)
