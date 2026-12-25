@@ -163,7 +163,7 @@ fn load_direct_requirements(
                 Ok(m) if is_member => manifests.insert(next, (dep_path, m, true)),
                 Ok(m) => manifests.push((dep_path, m, false)),
                 // Cargo never loads an optional dependency that a non-member leaves disabled.
-                Err(_) if !parent_is_member => {}
+                Err(_) if !parent_is_member && !dep_path.exists() => {}
                 Err(e) => warnings.push(e),
             }
         }
@@ -718,7 +718,7 @@ dev-inner = { path = "dev-inner" }"#,
     }
 
     #[test]
-    fn a_crate_shared_with_an_excluded_crate_is_still_a_member() {
+    fn a_crate_is_a_member_only_if_a_member_depends_on_it() {
         let shared = r#"common = { path = "../common" }"#;
         let reqs = load_ok(&[
             (
@@ -731,7 +731,17 @@ dev-inner = { path = "dev-inner" }"#,
                     )
                 ),
             ),
-            ("bench/Cargo.toml", &package("bench", shared)),
+            (
+                "bench/Cargo.toml",
+                &package(
+                    "bench",
+                    &format!("{shared}\nonly = {{ path = \"../only\" }}"),
+                ),
+            ),
+            (
+                "only/Cargo.toml",
+                &package("only", "[dev-dependencies]\ngadget = \"1\""),
+            ),
             ("server/Cargo.toml", &package("server", shared)),
             (
                 "common/Cargo.toml",
@@ -742,15 +752,19 @@ dev-inner = { path = "dev-inner" }"#,
     }
 
     #[test]
-    fn missing_optional_dependency_of_a_non_member_does_not_warn() {
-        let helper = r#"gone = { path = "../gone", optional = true }"#;
-        load_ok(&[
+    fn a_non_members_dependency_warns_only_if_its_manifest_is_broken() {
+        let helper = r#"gone = { path = "../gone", optional = true }
+broken = { path = "../broken" }"#;
+        let (_, warnings) = load(&[
             (
                 "Cargo.toml",
                 &package("root", r#"helper = { path = "helper" }"#),
             ),
             ("helper/Cargo.toml", &package("helper", helper)),
+            ("broken/Cargo.toml", "not a manifest"),
         ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("broken"), "{warnings:?}");
     }
 
     #[test]
