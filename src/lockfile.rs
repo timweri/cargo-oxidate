@@ -26,6 +26,17 @@ pub struct LoadedLockfile {
     pub packages: Vec<Package>,
 }
 
+/// Whether Cargo takes a package from crates.io. Cargo ignores the scheme, letter case,
+/// a trailing slash and `.git` in GitHub URLs, so this matches the index path loosely.
+fn is_crates_io(source: &cargo_lock::SourceId) -> bool {
+    let path = source.url().path().to_lowercase();
+    source.is_default_registry()
+        || source.is_registry()
+            && source.url().host_str() == Some("github.com")
+            && path.contains("rust-lang")
+            && path.contains("crates.io-index")
+}
+
 /// Loads every package in a lockfile, together with its canonical path.
 ///
 /// `path` is resolved against `working_dir` if relative, and must be a regular
@@ -66,10 +77,12 @@ pub fn load(path: &Path, working_dir: &Path) -> Result<LoadedLockfile> {
     let packages = lockfile
         .packages
         .into_iter()
+        // Cargo still reads the legacy `[root]` table as another package.
+        .chain(lockfile.root)
         .map(|p| Package {
             name: p.name.as_str().to_string(),
             version: p.version.to_string(),
-            is_registry: p.source.as_ref().is_some_and(|s| s.is_default_registry()),
+            is_registry: p.source.as_ref().is_some_and(is_crates_io),
             source: p.source.as_ref().map(|s| s.to_string()),
             dependencies: p
                 .dependencies
@@ -195,6 +208,22 @@ source = "registry+https://example.com/index"
         assert!(rand.source.is_some());
         assert_ne!(serde.source, rand.source);
         assert_eq!(local.source, None);
+    }
+
+    #[test]
+    fn crates_io_packages_are_eligible_however_the_lockfile_spells_them() {
+        let canonical = registry_entry("serde", "1.0.0");
+        for contents in [
+            canonical.replace("[[package]]", "[root]"),
+            canonical.replace("https:", "http:"),
+            canonical.replace(
+                "rust-lang/crates.io-index",
+                "Rust-Lang/crates.io-index.git/",
+            ),
+        ] {
+            assert!(load_packages(&contents)[0].is_registry, "{contents}");
+        }
+        assert!(!load_packages(&alt_registry_entry("serde", "1.0.0"))[0].is_registry);
     }
 
     #[test]
