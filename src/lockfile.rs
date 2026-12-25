@@ -26,15 +26,14 @@ pub struct LoadedLockfile {
     pub packages: Vec<Package>,
 }
 
-/// Whether Cargo takes a package from crates.io. Cargo ignores the scheme, letter case,
-/// a trailing slash and `.git` in GitHub URLs, so this matches the index path loosely.
+/// Whether Cargo takes a package from crates.io. Like Cargo, this ignores the scheme,
+/// letter case, a trailing slash and `.git` in GitHub URLs.
 fn is_crates_io(source: &cargo_lock::SourceId) -> bool {
     let path = source.url().path().to_lowercase();
     source.is_default_registry()
         || source.is_registry()
             && source.url().host_str() == Some("github.com")
-            && path.contains("rust-lang")
-            && path.contains("crates.io-index")
+            && path.trim_end_matches('/').trim_end_matches(".git") == "/rust-lang/crates.io-index"
 }
 
 /// Loads every package in a lockfile, together with its canonical path.
@@ -223,7 +222,12 @@ source = "registry+https://example.com/index"
         ] {
             assert!(load_packages(&contents)[0].is_registry, "{contents}");
         }
-        assert!(!load_packages(&alt_registry_entry("serde", "1.0.0"))[0].is_registry);
+        for contents in [
+            canonical.replace("rust-lang/", "rust-lang/staging."),
+            alt_registry_entry("serde", "1.0.0"),
+        ] {
+            assert!(!load_packages(&contents)[0].is_registry, "{contents}");
+        }
     }
 
     #[test]
