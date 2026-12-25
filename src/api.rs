@@ -126,20 +126,33 @@ pub struct UreqTransport {
     agent: ureq::Agent,
 }
 
+/// The CA certificates in the file named by `SSL_CERT_FILE`, or else the bundled ones.
+fn root_certs() -> RootCerts {
+    let path = std::env::var_os("SSL_CERT_FILE").unwrap_or_default();
+    if path.is_empty() {
+        return RootCerts::WebPki;
+    }
+    let pem = std::fs::read(&path).unwrap_or_default();
+    let certs: Vec<_> = parse_pem(&pem)
+        .filter_map(|item| match item {
+            Ok(PemItem::Certificate(cert)) => Some(cert),
+            _ => None,
+        })
+        .collect();
+    if certs.is_empty() {
+        eprintln!(
+            "warning: SSL_CERT_FILE has no readable certificates: {}. Using the bundled ones",
+            path.display()
+        );
+        return RootCerts::WebPki;
+    }
+    certs.into()
+}
+
 impl UreqTransport {
     pub fn new(timeout_secs: u64) -> Self {
-        // Like Cargo, trust the CA file named by SSL_CERT_FILE instead of the default roots.
-        let ca_file = std::env::var_os("SSL_CERT_FILE").and_then(|path| std::fs::read(path).ok());
-        let root_certs = ca_file.map_or(RootCerts::WebPki, |pem| {
-            parse_pem(&pem)
-                .filter_map(|item| match item {
-                    Ok(PemItem::Certificate(cert)) => Some(cert),
-                    _ => None,
-                })
-                .into()
-        });
         let agent = ureq::Agent::config_builder()
-            .tls_config(TlsConfig::builder().root_certs(root_certs).build())
+            .tls_config(TlsConfig::builder().root_certs(root_certs()).build())
             .user_agent(concat!(
                 "cargo-oxidate/",
                 env!("CARGO_PKG_VERSION"),

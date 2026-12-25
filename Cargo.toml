@@ -19,7 +19,7 @@ exclude = [
 cargo-lock = "10"
 clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
-ureq = { version = "3", features = ["rustls", "json", "socks-proxy"] }
+ureq = { version = "3.5", features = ["rustls", "json", "socks-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
