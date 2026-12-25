@@ -137,7 +137,11 @@ fn ignores_violations_that_are_not_too_new() {
     let transport = FakeTransport::default();
     transport.versions("serde", &[("1.0.0", 50)]);
     let violations = [too_new("serde", "1.0.0"), too_old];
-    let packages = [pkg("serde", "1.0.0", &[])];
+    // "app" has no scripted response, so looking it up without a candidate panics.
+    let packages = [
+        pkg("serde", "1.0.0", &[]),
+        pkg("app", "1.0.0", &[("serde", "1.0.0")]),
+    ];
     let outcomes = suggestions(transport, &violations, &packages, vec![]);
     assert_eq!(
         outcomes,
@@ -527,15 +531,20 @@ fn external_dependent_sharing_a_local_packages_identity_stays_unverified() {
 }
 
 #[test]
-fn local_requirements_are_enforced_while_an_external_dependent_stays_unverified() {
+fn local_requirements_are_enforced_while_other_dependents_stay_unverified() {
     let packages = [
         non_registry_pkg("app", "0.1.0", &[("foo", "1.9.0")]),
         external_pkg("vendor", "1.0.0", GIT_SOURCE, &[("foo", "1.9.0")]),
+        non_registry_pkg("two", "0.1.0", &[("foo", "1.9.0"), ("foo", "2.0.0")]),
     ];
-    let requirements = [local_requirement("app", "0.1.0", "foo", "^1.8.5")];
+    let requirements = [
+        local_requirement("app", "0.1.0", "foo", "^1.8.5"),
+        local_requirement("two", "0.1.0", "foo", "^1"),
+        local_requirement("two", "0.1.0", "foo", ">=1.8"),
+    ];
     let gathered = gather(FakeTransport::default(), &packages, &requirements, "1.9.0");
     assert_eq!(reqs(&gathered), ["^1.8.5"]);
-    assert_eq!(gathered.unverified_dependents, ["vendor"]);
+    assert_eq!(gathered.unverified_dependents, ["vendor", "two"]);
 }
 
 #[test]
@@ -683,8 +692,8 @@ fn an_unreadable_dependent_does_not_hide_another_dependents_requirement() {
         r#"{"vers":"1.0.0","deps":[{"name":"foo","req":"^1.8"}]}"#,
     );
     let packages = [
-        pkg("unreadable", "1.0.0", &[("foo", "1.9.0")]),
         pkg("app", "1.0.0", &[("foo", "1.9.0")]),
+        pkg("unreadable", "1.0.0", &[("foo", "1.9.0")]),
     ];
     let gathered = gather(transport, &packages, &[], "1.9.0");
     assert_eq!(reqs(&gathered), ["^1.8"]);
