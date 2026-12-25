@@ -511,7 +511,7 @@ fn suggest_one<T: Transport>(
             dependents,
             names,
             &project.requirements,
-            project.dir,
+            project.working_dir,
             target,
             &locked,
         )

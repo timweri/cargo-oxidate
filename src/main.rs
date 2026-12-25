@@ -285,7 +285,8 @@ fn run(cli: Cli, verbosity: Verbosity) -> report::RunReport {
         }
     };
 
-    let working_dir = match std::env::current_dir() {
+    // The lockfile path is canonical too, so the two can be compared on Windows.
+    let working_dir = match std::env::current_dir().and_then(|dir| dir.canonicalize()) {
         Ok(directory) => directory,
         Err(error) => {
             return failed_report(
