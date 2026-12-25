@@ -370,3 +370,22 @@ fn invalid_format_is_left_to_clap() {
             .contains("invalid value")
     );
 }
+
+#[test]
+fn a_certificate_file_without_certificates_causes_a_warning() {
+    let (project, cache) = fixture();
+    for file in ["Cargo.lock", "missing.pem"] {
+        let output = Command::new(BIN)
+            .current_dir(project.path())
+            .env("SSL_CERT_FILE", file)
+            .args(["--min-age-days", "30", "--cache-path"])
+            .arg(&cache)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("no readable certificates: {file}")),
+            "{stderr}"
+        );
+    }
+}

@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
+use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 
 use crate::cache::{CacheWarning, ResponseCache};
 
@@ -100,9 +101,33 @@ pub struct UreqTransport {
     agent: ureq::Agent,
 }
 
+/// The CA certificates in the file named by `SSL_CERT_FILE`, or else the bundled ones.
+fn root_certs() -> RootCerts {
+    let path = std::env::var_os("SSL_CERT_FILE").unwrap_or_default();
+    if path.is_empty() {
+        return RootCerts::WebPki;
+    }
+    let pem = std::fs::read(&path).unwrap_or_default();
+    let certs: Vec<_> = parse_pem(&pem)
+        .filter_map(|item| match item {
+            Ok(PemItem::Certificate(cert)) => Some(cert),
+            _ => None,
+        })
+        .collect();
+    if certs.is_empty() {
+        eprintln!(
+            "warning: SSL_CERT_FILE has no readable certificates: {}. Using the bundled ones",
+            path.display()
+        );
+        return RootCerts::WebPki;
+    }
+    certs.into()
+}
+
 impl UreqTransport {
     pub fn new(timeout_secs: u64) -> Self {
         let agent = ureq::Agent::config_builder()
+            .tls_config(TlsConfig::builder().root_certs(root_certs()).build())
             .user_agent(concat!(
                 "cargo-oxidate/",
                 env!("CARGO_PKG_VERSION"),
