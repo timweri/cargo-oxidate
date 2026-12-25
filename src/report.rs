@@ -360,28 +360,17 @@ fn other_outcome_line(outcome: &Outcome) -> Option<String> {
             newest_compliant,
             blocker,
         } => {
-            let (name_and_version, source) = match &blocker.kind {
-                BlockerKind::Manifest => (blocker.name.clone(), blocker.name.clone()),
+            let source = match &blocker.kind {
+                BlockerKind::Manifest => blocker.name.clone(),
                 BlockerKind::Package {
                     version,
                     package_spec,
-                } => {
-                    let name_and_version = format!("{} {version}", blocker.name);
-                    // A bare spec leaves the short form; a qualified one names the source.
-                    let source = if *package_spec == blocker.name {
-                        name_and_version.clone()
-                    } else {
-                        format!("{package_spec}@{version}")
-                    };
-                    (name_and_version, source)
-                }
+                } => format!("{package_spec}@{version}"),
             };
             let also_suggested = if blocker.also_suggested {
-                format!(
-                    " ({name_and_version} also has a suggested downgrade above; applying it may unblock this, so re-run to check)"
-                )
+                " (its own downgrade is suggested above; applying it may unblock this, so re-run to check)"
             } else {
-                String::new()
+                ""
             };
             Some(format!(
                 "  Downgrade blocked by dependency requirements for {package_spec}@{locked_version}: newest eligible version is {newest_compliant}, but {source} requires {}{also_suggested}",
@@ -435,43 +424,30 @@ mod tests {
     }
 
     #[test]
-    fn blocker_line_qualifies_the_blocker_only_when_its_spec_is_not_the_bare_name() {
-        let spec = "registry+https://example.com/index#clap";
-        let tail = |kind: BlockerKind, also_suggested| {
-            let line = other_outcome_line(&Outcome {
-                package: "clap_derive".into(),
-                package_spec: "clap_derive".into(),
-                locked_version: "4.6.9".into(),
-                kind: OutcomeKind::Blocked {
-                    newest_compliant: "4.6.7".into(),
-                    blocker: Blocker {
-                        name: "clap".into(),
-                        kind,
-                        requirement: "=4.6.9".into(),
-                        also_suggested,
+    fn blocked_line_points_to_the_blockers_own_suggestion() {
+        let line = other_outcome_line(&Outcome {
+            package: "clap_derive".into(),
+            package_spec: "clap_derive".into(),
+            locked_version: "4.6.9".into(),
+            kind: OutcomeKind::Blocked {
+                newest_compliant: "4.6.7".into(),
+                blocker: Blocker {
+                    name: "clap".into(),
+                    kind: BlockerKind::Package {
+                        version: "4.6.9".into(),
+                        package_spec: "clap".into(),
                     },
+                    requirement: "=4.6.9".into(),
+                    also_suggested: true,
                 },
-            })
-            .unwrap();
-            line.split_once(", but ").unwrap().1.to_string()
-        };
-        let package = |package_spec: &str| BlockerKind::Package {
-            version: "4.6.9".into(),
-            package_spec: package_spec.into(),
-        };
-
-        assert_eq!(tail(BlockerKind::Manifest, false), "clap requires =4.6.9");
-        assert_eq!(tail(package("clap"), false), "clap 4.6.9 requires =4.6.9");
-        assert_eq!(
-            tail(package(spec), false),
-            format!("{spec}@4.6.9 requires =4.6.9")
-        );
-        // The note keeps the short form rather than repeating the spec.
-        assert_eq!(
-            tail(package(spec), true),
-            format!(
-                "{spec}@4.6.9 requires =4.6.9 (clap 4.6.9 also has a suggested downgrade above; applying it may unblock this, so re-run to check)"
-            )
+            },
+        })
+        .unwrap();
+        assert!(
+            line.ends_with(
+                "but clap@4.6.9 requires =4.6.9 (its own downgrade is suggested above; applying it may unblock this, so re-run to check)"
+            ),
+            "{line}"
         );
     }
 }

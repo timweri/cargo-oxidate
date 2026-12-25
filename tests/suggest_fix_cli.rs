@@ -144,7 +144,7 @@ fn suggest_fix_cli_reports_mixed_outcomes_and_preserves_project_files() {
     );
     assert!(
         stdout.contains(
-            "  Downgrade blocked by dependency requirements for gamma@1.5.0: newest eligible version is 1.4.0, but consumer 2.0.0 requires ^1.5\n"
+            "  Downgrade blocked by dependency requirements for gamma@1.5.0: newest eligible version is 1.4.0, but consumer@2.0.0 requires ^1.5\n"
         ),
         "stdout was:\n{stdout}"
     );
