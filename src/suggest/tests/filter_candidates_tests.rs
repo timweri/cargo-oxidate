@@ -8,6 +8,7 @@ fn kept(
     allow_prerelease: bool,
 ) -> Vec<String> {
     filter_candidates(
+        "foo",
         versions,
         &v(locked),
         &age_policy(max_days),
@@ -38,6 +39,18 @@ fn excludes_too_new_yanked_and_out_of_range() {
     ];
 
     assert_eq!(kept(&versions, "1.5.0", None, false), ["1.2.0", "1.0.0"]);
+}
+
+#[test]
+fn an_exempt_version_is_kept_whatever_its_age() {
+    let exempt = vec!["foo@1.3.0".to_string()];
+    let policy = crate::report::Policy::new(Some(30), None, false, exempt);
+    let policy = FreshnessPolicy::new(&policy).unwrap();
+    let versions = published(&[("1.2.0", 100), ("1.3.0", 5), ("1.4.0", 5)]);
+
+    let kept = filter_candidates("foo", &versions, &v("1.5.0"), &policy, now(), false);
+
+    assert_eq!(kept, [(v("1.3.0"), 5), (v("1.2.0"), 100)]);
 }
 
 #[test]

@@ -91,11 +91,12 @@ fn same_compatible_zone(a: &Version, b: &Version) -> bool {
     }
 }
 
-/// Keeps old-enough, non-yanked compatible versions older than `locked`
-/// and no older than the maximum age, ordered by semver precedence
+/// Keeps non-yanked compatible versions older than `locked` that pass the
+/// age check or are exempt from it, ordered by semver precedence
 /// descending (publish date breaks ties). Excludes prereleases unless
 /// allowed or `locked` is one.
 fn filter_candidates(
+    name: &str,
     versions: &[IndexRecord],
     locked: &Version,
     policy: &FreshnessPolicy,
@@ -109,8 +110,10 @@ fn filter_candidates(
         .filter(|v| !v.yanked)
         .filter_map(|v| {
             let published = v.pubtime?;
-            let Decision::Compliant { age_days } = policy.evaluate(Some(published), now) else {
-                return None;
+            let age_days = match policy.evaluate(Some(published), now) {
+                Decision::Compliant { age_days } => age_days,
+                _ if policy.is_exempt(name, &v.vers) => (now - published).num_days(),
+                _ => return None,
             };
             let parsed = Version::parse(&v.vers).ok()?;
             if !allow_pre && !parsed.pre.is_empty() {
@@ -505,6 +508,7 @@ fn suggest_one<T: Transport>(
         return Err(format!("crates.io returned no versions for {name}"));
     }
     let candidates = filter_candidates(
+        name,
         versions,
         &locked,
         options.policy,
