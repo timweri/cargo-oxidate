@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
+use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 
 use crate::cache::{CacheWarning, ResponseCache};
 
@@ -127,7 +128,18 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new(timeout_secs: u64) -> Self {
+        // Like Cargo, trust the CA file named by SSL_CERT_FILE instead of the default roots.
+        let ca_file = std::env::var_os("SSL_CERT_FILE").and_then(|path| std::fs::read(path).ok());
+        let root_certs = ca_file.map_or(RootCerts::WebPki, |pem| {
+            parse_pem(&pem)
+                .filter_map(|item| match item {
+                    Ok(PemItem::Certificate(cert)) => Some(cert),
+                    _ => None,
+                })
+                .into()
+        });
         let agent = ureq::Agent::config_builder()
+            .tls_config(TlsConfig::builder().root_certs(root_certs).build())
             .user_agent(concat!(
                 "cargo-oxidate/",
                 env!("CARGO_PKG_VERSION"),
