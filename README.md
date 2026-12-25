@@ -73,7 +73,8 @@ when the tool cannot confirm they are active.
 
 ## Caching
 
-The CLI spaces crates.io API requests one second apart. Caching speeds up repeat checks.
+Publish dates come from the crates.io index. The CLI falls back to the crates.io API, one request per
+second. Caching speeds up repeat checks.
 
 ```sh
 cargo oxidate --min-age-days 14 --max-age-days 730 --cache-path .cache/oxidate.json

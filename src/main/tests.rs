@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::test_support::{
-    FakeTransport, ScriptedResponse, instant_policy, version_body, version_url,
+    FakeTransport, ScriptedResponse, api_only_transport, instant_policy, version_body, version_url,
 };
 
 fn package(name: &str, version: &str, is_registry: bool) -> lockfile::Package {
@@ -38,7 +38,7 @@ fn suggest_fix_and_include_prerelease_require_their_prerequisite_flags() {
 #[test]
 fn required_lookup_errors_take_precedence_and_keep_other_findings() {
     let now = chrono::Utc::now();
-    let transport = FakeTransport::default();
+    let transport = api_only_transport();
     transport.push(
         &version_url("young", "1.0.0"),
         ScriptedResponse::Http(200, version_body(now)),
@@ -91,7 +91,7 @@ fn required_lookup_errors_take_precedence_and_keep_other_findings() {
 #[test]
 fn excluded_missing_dates_are_not_required_errors() {
     let now = chrono::Utc::now();
-    let transport = FakeTransport::default();
+    let transport = api_only_transport();
     transport.push(
         &version_url("missing", "1.0.0"),
         ScriptedResponse::Http(404, String::new()),
@@ -116,7 +116,7 @@ fn excluded_missing_dates_are_not_required_errors() {
 #[test]
 fn exclude_missing_keeps_lookup_failures_and_later_violations() {
     let now = chrono::Utc::now();
-    let transport = FakeTransport::default();
+    let transport = api_only_transport();
     for (name, status, body) in [
         ("missing", 404, String::new()),
         ("flaky", 503, String::new()),

@@ -41,6 +41,7 @@ pub struct IndexRecord {
     pub yanked: bool,
     #[serde(default)]
     pub deps: Vec<IndexDep>,
+    pub pubtime: Option<DateTime<Utc>>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -187,11 +188,15 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Index failures in a row after which only the API is asked for dates.
+const MAX_INDEX_FAILURES: u32 = 3;
+
 pub struct CratesIoClient<T: Transport = UreqTransport> {
     transport: T,
     cache: ResponseCache,
     cache_max_age: ChronoDuration,
     retry_policy: RetryPolicy,
+    index_failures: u32,
 }
 
 impl CratesIoClient<UreqTransport> {
@@ -217,6 +222,7 @@ impl<T: Transport> CratesIoClient<T> {
             cache: ResponseCache::load(cache_path),
             cache_max_age: ChronoDuration::hours(cache_max_age_hours as i64),
             retry_policy,
+            index_failures: 0,
         }
     }
 
@@ -315,6 +321,24 @@ impl<T: Transport> CratesIoClient<T> {
     ) -> Result<Option<DateTime<Utc>>, FetchError> {
         if let Some(date) = self.cache.get_publish_date(name, version) {
             return Ok(Some(date));
+        }
+
+        // The index has no rate limit. The slower API has the last word when
+        // the index fails, lags behind or has no date for this version.
+        if self.index_failures < MAX_INDEX_FAILURES {
+            let records = self.fetch_index_record_uncached(name);
+            // An index that hangs would cost every package a full timeout.
+            self.index_failures = match records {
+                Err(FetchError::Retryable(_)) => self.index_failures + 1,
+                _ => 0,
+            };
+            if let Ok(records) = records
+                && let Some(record) = records.iter().find(|r| r.vers == version)
+                && let Some(date) = record.pubtime
+            {
+                self.cache.set_publish_date(name, version, date);
+                return Ok(Some(date));
+            }
         }
 
         let result = self.with_retry(|client| {
@@ -416,6 +440,7 @@ pub(crate) mod test_support {
     pub(crate) struct FakeTransport {
         responses: RefCell<HashMap<String, VecDeque<ScriptedResponse>>>,
         pub(super) calls: RefCell<Vec<Instant>>,
+        pub(crate) empty_index: bool,
     }
 
     impl FakeTransport {
@@ -440,6 +465,10 @@ pub(crate) mod test_support {
             let queued = responses
                 .get_mut(url)
                 .and_then(|q| q.pop_front())
+                .or_else(|| {
+                    let empty = self.empty_index && url.starts_with("https://index.crates.io/");
+                    empty.then(|| ScriptedResponse::Http(404, String::new()))
+                })
                 .unwrap_or_else(|| panic!("no scripted response left for {url}"));
 
             match queued {
@@ -468,6 +497,14 @@ pub(crate) mod test_support {
         format!(r#"{{"version":{{"created_at":"{created_at}"}}}}"#)
     }
 
+    /// For date checks: every crate is missing from the index.
+    pub(crate) fn api_only_transport() -> FakeTransport {
+        FakeTransport {
+            empty_index: true,
+            ..Default::default()
+        }
+    }
+
     /// Retry and pacing delays zeroed out, so the test suite doesn't sleep.
     pub(crate) fn instant_policy(retry_count: u32) -> super::RetryPolicy {
         super::RetryPolicy {
@@ -481,8 +518,8 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::test_support::{
-        FakeTransport, ScriptedResponse, index_url, instant_policy, version_body, version_url,
-        versions_url,
+        FakeTransport, ScriptedResponse, api_only_transport, index_url, instant_policy,
+        version_body, version_url, versions_url,
     };
     use super::*;
     use std::time::Instant;
@@ -493,6 +530,7 @@ mod tests {
             vers: vers.to_string(),
             yanked: false,
             deps: vec![],
+            pubtime: None,
         }
     }
 
@@ -506,7 +544,7 @@ mod tests {
         let blocking_parent = dir.path().join("not-a-directory");
         let cache_path = blocking_parent.join("responses.json");
         let url = version_url("serde", "1.0.0");
-        let transport = FakeTransport::default();
+        let transport = api_only_transport();
         transport.push(
             &url,
             ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
@@ -541,7 +579,7 @@ mod tests {
         ];
         for failure in failures {
             let url = version_url("serde", "1.0.0");
-            let transport = FakeTransport::default();
+            let transport = api_only_transport();
             transport.push(&url, failure);
             transport.push(
                 &url,
@@ -551,7 +589,7 @@ mod tests {
             let mut client = fast_client(transport);
             let result = client.fetch_publish_date("serde", "1.0.0").unwrap();
             assert!(result.is_some());
-            assert_eq!(client.transport.call_count(), 2);
+            assert_eq!(client.transport.call_count(), 3);
         }
     }
 
@@ -562,20 +600,88 @@ mod tests {
             ScriptedResponse::Http(200, "not json".to_string()),
         ];
         for response in responses {
-            let transport = FakeTransport::default();
+            let transport = api_only_transport();
             transport.push(&version_url("serde", "1.0.0"), response);
 
             let mut client = fast_client(transport);
             let result = client.fetch_publish_date("serde", "1.0.0");
             assert!(matches!(result, Err(FetchError::Permanent(_))));
-            assert_eq!(client.transport.call_count(), 1);
+            assert_eq!(client.transport.call_count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_date_from_the_index_needs_no_api_request() {
+        let transport = FakeTransport::default();
+        transport.push(
+            &index_url("serde"),
+            ScriptedResponse::Http(
+                200,
+                r#"{"vers":"1.0.0","yanked":true,"pubtime":"2020-01-01T00:00:00Z"}"#.into(),
+            ),
+        );
+
+        let mut client = fast_client(transport);
+        for _ in 0..2 {
+            let date = client.fetch_publish_date("serde", "1.0.0").unwrap();
+            assert_eq!(date, Some("2020-01-01T00:00:00Z".parse().unwrap()));
+        }
+        assert_eq!(client.transport.call_count(), 1);
+    }
+
+    #[test]
+    fn the_index_is_skipped_after_three_failures_in_a_row() {
+        let transport = FakeTransport::default();
+        // The 404 for `c` is an answer, so counting starts again. `g` has no index response.
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        for name in names {
+            match name {
+                "c" => transport.push(&index_url(name), ScriptedResponse::Http(404, String::new())),
+                "g" => {}
+                _ => transport.push(&index_url(name), ScriptedResponse::Error),
+            }
+            transport.push(
+                &version_url(name, "1.0.0"),
+                ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
+            );
+        }
+
+        let mut client = fast_client(transport);
+        for name in names {
+            assert!(client.fetch_publish_date(name, "1.0.0").unwrap().is_some());
+        }
+        assert_eq!(client.transport.call_count(), 6 + 7);
+    }
+
+    #[test]
+    fn an_index_without_the_date_falls_back_to_the_api() {
+        let responses = [
+            ScriptedResponse::Error,
+            ScriptedResponse::Http(200, "not json".into()),
+            ScriptedResponse::Http(200, r#"{"vers":"1.0.0"}"#.into()),
+            ScriptedResponse::Http(
+                200,
+                r#"{"vers":"0.9.0","pubtime":"2019-01-01T00:00:00Z"}"#.into(),
+            ),
+        ];
+        for response in responses {
+            let transport = FakeTransport::default();
+            transport.push(&index_url("serde"), response);
+            transport.push(
+                &version_url("serde", "1.0.0"),
+                ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
+            );
+
+            let mut client = fast_client(transport);
+            let date = client.fetch_publish_date("serde", "1.0.0").unwrap();
+            assert_eq!(date, Some("2020-01-01T00:00:00Z".parse().unwrap()));
         }
     }
 
     #[test]
     fn not_found_yields_no_date_not_an_error() {
         let url = version_url("serde", "1.0.0");
-        let transport = FakeTransport::default();
+        let transport = api_only_transport();
         transport.push(&url, ScriptedResponse::Http(404, String::new()));
 
         let mut client = fast_client(transport);
@@ -587,7 +693,7 @@ mod tests {
     fn gives_up_after_retry_count_attempts() {
         for retry_count in [1, 3] {
             let url = version_url("serde", "1.0.0");
-            let transport = FakeTransport::default();
+            let transport = api_only_transport();
             for _ in 0..retry_count {
                 transport.push(&url, ScriptedResponse::Http(503, String::new()));
             }
@@ -596,13 +702,13 @@ mod tests {
                 CratesIoClient::with_transport(transport, None, 24, instant_policy(retry_count));
             let result = client.fetch_publish_date("serde", "1.0.0");
             assert!(matches!(result, Err(FetchError::Retryable(_))));
-            assert_eq!(client.transport.call_count(), retry_count as usize);
+            assert_eq!(client.transport.call_count(), retry_count as usize + 1);
         }
     }
 
     #[test]
     fn default_policy_spaces_uncached_api_requests_by_at_least_one_second() {
-        let transport = FakeTransport::default();
+        let transport = api_only_transport();
         transport.push(
             &version_url("serde", "1.0.0"),
             ScriptedResponse::Http(200, version_body("2020-01-01T00:00:00Z")),
@@ -618,7 +724,7 @@ mod tests {
         client.fetch_all_versions("serde").unwrap();
 
         let calls = client.transport.calls.borrow();
-        assert!(calls[1].duration_since(calls[0]) >= Duration::from_secs(1));
+        assert!(calls[2].duration_since(calls[1]) >= Duration::from_secs(1));
     }
 
     #[test]

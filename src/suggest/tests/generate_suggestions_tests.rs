@@ -798,6 +798,7 @@ fn stale_cached_index_records_missing_dependent_version_are_refetched() {
             vers: "1.0.0".to_string(),
             yanked: false,
             deps: vec![],
+            pubtime: None,
         }],
     );
     cache.save().unwrap();
