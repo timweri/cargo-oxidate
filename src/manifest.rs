@@ -37,7 +37,8 @@ pub struct DirectRequirement {
 /// The project beside the resolved lockfile. A bare lockfile can still be
 /// checked, but its update command must name the missing manifest explicitly.
 pub struct Project<'a> {
-    pub dir: &'a Path,
+    /// Manifest paths in reports are shown relative to this directory.
+    pub working_dir: &'a Path,
     pub requirements: Vec<DirectRequirement>,
     pub update_manifest: Option<String>,
 }
@@ -87,7 +88,7 @@ pub fn load_project<'a>(
     };
 
     Ok(Project {
-        dir,
+        working_dir,
         requirements,
         update_manifest,
     })

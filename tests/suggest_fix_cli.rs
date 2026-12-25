@@ -346,7 +346,7 @@ fn suggest_fix_uses_manifest_beside_the_symlinks_real_lockfile() {
     // Only the real manifest pins beta.
     assert!(
         stdout.contains(
-            "for beta@1.5.0: newest eligible version is 1.4.0, but app/Cargo.toml requires ^1.5"
+            "for beta@1.5.0: newest eligible version is 1.4.0, but real/app/Cargo.toml requires ^1.5"
         ),
         "{stdout}"
     );

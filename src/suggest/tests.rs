@@ -78,7 +78,7 @@ fn too_new(package: &str, locked_version: &str) -> Violation {
 
 fn project(requirements: Vec<DirectRequirement>) -> Project<'static> {
     Project {
-        dir: Path::new("/work"),
+        working_dir: Path::new("/work"),
         requirements,
         update_manifest: None,
     }
