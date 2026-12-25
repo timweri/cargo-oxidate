@@ -688,6 +688,16 @@ fn only_crates_io_declarations_constrain_the_crates_io_package() {
 }
 
 #[test]
+fn manifests_are_named_relative_to_the_working_directory() {
+    for (path, label) in [
+        ("/a/ws/helper/Cargo.toml", "helper/Cargo.toml"),
+        ("/a/helper/Cargo.toml", "../helper/Cargo.toml"),
+    ] {
+        assert_eq!(manifest_label(Path::new(path), Path::new("/a/ws")), label);
+    }
+}
+
+#[test]
 fn manifest_constraint_is_scoped_to_the_declaring_dependent() {
     // member_a locks foo 2.5.0 and requires ^2; member_b locks a
     // different foo version and requires ^2.4. member_b's requirement also
